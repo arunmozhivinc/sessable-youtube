@@ -785,6 +785,16 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
     if inset_count:
         print(f"   📹 Camera-inset layout on {inset_count} scene(s)")
 
+    # Optional no-blur mode: promote any remaining GENERAL (blurred-bar) scene
+    # to full-bleed TRACK (face/person tracking with smooth center-crop fallback)
+    # while preserving explicit SPLIT / SCREENCAST / WIDE choices.
+    if (os.environ.get("NO_BLUR_BARS", "").strip().lower() in ("1", "true", "yes")
+            and force_strategy != "WIDE"):
+        promoted = sum(1 for s in strategies if s == "GENERAL")
+        if promoted:
+            strategies = ["TRACK" if s == "GENERAL" else s for s in strategies]
+            print(f"   📐 NO_BLUR_BARS: promoted {promoted} GENERAL scene(s) to full-frame TRACK")
+
     # The crop geometry comes from the SOURCE dims only — SmoothedCameraman
     # derives crop_width/crop_height from video_width/video_height and never
     # reads the output pair. So out_w/out_h being the (possibly upscaled)

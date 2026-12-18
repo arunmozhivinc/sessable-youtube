@@ -227,7 +227,11 @@ def run_whisper_transcription(media_path, **params):
 
 
 def _transcribe_with_whisper(media_path):
-    segments, info = run_whisper_transcription(media_path, **WHISPER_TRANSCRIBE_PARAMS)
+    params = dict(WHISPER_TRANSCRIBE_PARAMS)
+    forced_lang = os.environ.get("WHISPER_LANGUAGE", "").strip().lower()
+    if forced_lang and forced_lang != "auto":
+        params["language"] = forced_lang
+    segments, info = run_whisper_transcription(media_path, **params)
 
     out_segments = []
     text_parts = []

@@ -31,11 +31,15 @@ export default defineConfig({
   },
   server: {
     allowedHosts: [
+      'localhost',
+      '127.0.0.1',
+      'sessable.app',
       'openshorts.app',
       'www.openshorts.app'
     ],
     proxy: {
-      '/api': { target: backend, changeOrigin: true },
+      // Disable proxy timeouts so multi-GB video uploads and long CPU rerenders don't drop.
+      '/api': { target: backend, changeOrigin: true, timeout: 0, proxyTimeout: 0 },
       '/videos': { target: backend, changeOrigin: true },
       '/thumbnails': { target: backend, changeOrigin: true },
       '/gallery': { target: backend, changeOrigin: true },

@@ -37,6 +37,58 @@ MAX_TOTAL_SECONDS = 180.0
 # round-tripping; treat them as inside.
 RANGE_TOLERANCE = 0.05
 
+# Supported between-segment FFmpeg xfade transitions (plus "none" for hard cut).
+TRANSITIONS = {
+    "none": "None (hard cut)",
+    "fade": "Crossfade",
+    "fadeblack": "Dip to black",
+    "fadewhite": "Flash white",
+    "dissolve": "Dissolve",
+    "smoothleft": "Smooth left",
+    "smoothright": "Smooth right",
+    "wipeleft": "Wipe left",
+    "wiperight": "Wipe right",
+    "zoomin": "Zoom in",
+    "hblur": "Blur",
+}
+DEFAULT_TRANSITION_DURATION = 0.4
+MIN_TRANSITION_DURATION = 0.1
+MAX_TRANSITION_DURATION = 1.5
+MAX_FADE_SECONDS = 3.0
+
+
+def normalize_transition(transition="none", transition_duration=DEFAULT_TRANSITION_DURATION,
+                         fade_in=0.0, fade_out=0.0):
+    """Validate transition and intro/outro fade parameters."""
+    kind = str(transition or "none").strip().lower()
+    if kind not in TRANSITIONS:
+        raise RecutError(
+            f"unknown transition '{kind}' (choose one of: {', '.join(TRANSITIONS)})")
+    try:
+        dur = float(DEFAULT_TRANSITION_DURATION if transition_duration is None else transition_duration)
+        fi = float(0.0 if fade_in is None else fade_in)
+        fo = float(0.0 if fade_out is None else fade_out)
+    except (TypeError, ValueError):
+        raise RecutError("transition_duration, fade_in and fade_out must be numbers")
+    if dur != dur or fi != fi or fo != fo:
+        raise RecutError("transition_duration, fade_in and fade_out must be numbers")
+    dur = round(max(MIN_TRANSITION_DURATION, min(MAX_TRANSITION_DURATION, dur)), 3)
+    fi = round(max(0.0, min(MAX_FADE_SECONDS, fi)), 3)
+    fo = round(max(0.0, min(MAX_FADE_SECONDS, fo)), 3)
+    return kind, dur, fi, fo
+
+
+def effective_overlaps(durations, transition="none",
+                       transition_duration=DEFAULT_TRANSITION_DURATION):
+    """Per-join xfade overlap durations, clamped to 40% of either adjacent clip."""
+    if transition == "none" or len(durations) < 2 or transition_duration <= 0:
+        return [0.0] * max(0, len(durations) - 1)
+    overlaps = []
+    for a, b in zip(durations, durations[1:]):
+        cap = max(0.0, min(float(a), float(b)) * 0.4)
+        overlaps.append(round(min(float(transition_duration), cap), 3))
+    return overlaps
+
 
 class RecutError(ValueError):
     """Invalid EDL — safe to surface verbatim as a 400 detail."""
@@ -76,8 +128,10 @@ def normalize_segments(segments, source_duration=None):
     return normalized
 
 
-def total_duration(segments):
-    return round(sum(s["end"] - s["start"] for s in segments), 3)
+def total_duration(segments, transition="none", transition_duration=0.0):
+    durations = [float(s["end"]) - float(s["start"]) for s in segments]
+    overlap = sum(effective_overlaps(durations, transition, transition_duration))
+    return round(max(0.0, sum(durations) - overlap), 3)
 
 
 def within_range(segments, range_start, range_end, tolerance=RANGE_TOLERANCE):
@@ -140,22 +194,25 @@ def transcript_words(transcript):
     return words
 
 
-def virtual_transcript(transcript, segments):
+def virtual_transcript(transcript, segments, transition="none",
+                       transition_duration=0.0):
     """Remap a source-absolute transcript onto the concatenated clip timeline.
 
     Each EDL segment becomes one synthetic transcript segment whose words are
-    shifted so t=0 is the start of the recut clip. This is what lets
-    auto-captions and subtitle restyles work on multi-segment clips: they keep
-    slicing "words between clip_start and clip_end" exactly as before, against
-    this transcript with clip_start=0.
+    shifted so t=0 is the start of the recut clip. When an xfade transition is
+    active, each join overlaps by its effective duration so captions stay in
+    sync with the shortened audio/video.
     """
+    durations = [float(seg["end"]) - float(seg["start"]) for seg in segments]
+    overlaps = effective_overlaps(durations, transition, transition_duration)
+    all_words = transcript_words(transcript)
     out_segments = []
     offset = 0.0
-    for seg in segments:
+    for idx, seg in enumerate(segments):
         seg_start, seg_end = float(seg["start"]), float(seg["end"])
         seg_duration = seg_end - seg_start
         words = []
-        for w in transcript_words(transcript):
+        for w in all_words:
             if w["e"] <= seg_start or w["s"] >= seg_end:
                 continue
             words.append({
@@ -173,7 +230,7 @@ def virtual_transcript(transcript, segments):
             "text": "".join(w["word"] for w in words).strip(),
             "words": words,
         })
-        offset += seg_duration
+        offset += seg_duration - (overlaps[idx] if idx < len(overlaps) else 0.0)
     return {
         "language": (transcript or {}).get("language", "en"),
         "segments": out_segments,
@@ -213,10 +270,216 @@ def concat_command(list_path, out_path):
     ]
 
 
-def run_cut_concat(input_path, segments, out_path, workdir, runner=None):
+def _probe_media(path):
+    """Return (duration_s, has_audio, fps, width, height) for a rendered part."""
+    try:
+        out = subprocess.check_output([
+            "ffprobe", "-v", "error", "-print_format", "json",
+            "-show_format", "-show_streams", path,
+        ], stderr=subprocess.DEVNULL, timeout=30)
+        info = json.loads(out.decode("utf-8", "replace"))
+    except Exception:
+        return None
+    streams = info.get("streams") or []
+    vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    astream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    try:
+        dur = float((info.get("format") or {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur <= 0 and vstream:
+        try:
+            dur = float(vstream.get("duration") or 0)
+        except (TypeError, ValueError):
+            dur = 0.0
+    fps = 30.0
+    if vstream:
+        raw_fps = vstream.get("avg_frame_rate") or vstream.get("r_frame_rate") or "30/1"
+        try:
+            num, den = (float(x) for x in raw_fps.split("/")) if "/" in raw_fps else (float(raw_fps), 1.0)
+            if den > 0 and 1.0 <= num / den <= 120.0:
+                fps = num / den
+        except (TypeError, ValueError):
+            pass
+    w = int((vstream or {}).get("width") or 0)
+    h = int((vstream or {}).get("height") or 0)
+    return dur, bool(astream), fps, w, h
+
+
+def _fade_filters(total_dur, fade_in, fade_out):
+    """Return (video_filters, audio_filters) for intro/outro fade-from/to-black."""
+    vf, af = [], []
+    dur = max(0.0, float(total_dur))
+    fi = min(float(fade_in), dur * 0.45) if fade_in > 0 else 0.0
+    fo = min(float(fade_out), dur * 0.45) if fade_out > 0 else 0.0
+    if fi >= 0.05:
+        vf.append(f"fade=t=in:st=0:d={fi:.3f}")
+        af.append(f"afade=t=in:st=0:d={fi:.3f}")
+    if fo >= 0.05 and dur > fo:
+        st = max(0.0, dur - fo)
+        vf.append(f"fade=t=out:st={st:.3f}:d={fo:.3f}")
+        af.append(f"afade=t=out:st={st:.3f}:d={fo:.3f}")
+    return vf, af
+
+
+def _audio_codec_args():
+    """audio_encode_args() minus any -af flag (already applied on the cut parts,
+    and FFmpeg rejects -af alongside a second -af or -filter_complex)."""
+    raw = list(audio_encode_args())
+    out = []
+    i = 0
+    while i < len(raw):
+        if raw[i] in ("-af", "-filter:a") and i + 1 < len(raw):
+            i += 2
+            continue
+        out.append(raw[i])
+        i += 1
+    return out
+
+
+def apply_fades_command(in_path, duration, has_audio, fade_in, fade_out, out_path):
+    """Apply intro/outro fade-in/fade-out on a single clip."""
+    vf, af = _fade_filters(duration, fade_in, fade_out)
+    cmd = ["ffmpeg", "-y", "-i", in_path]
+    if vf:
+        cmd.extend(["-vf", ",".join(vf)])
+    cmd.extend(video_encode_args(QUALITY_FAST))
+    if has_audio:
+        if af:
+            cmd.extend(["-af", ",".join(af)])
+        cmd.extend(_audio_codec_args())
+    cmd.extend([*METADATA_SCRUB, "-movflags", "+faststart", out_path])
+    return cmd
+
+
+def xfade_concat_command(part_paths, durations, has_audio, transition,
+                         transition_duration, out_path, fps=30.0,
+                         width=0, height=0, fade_in=0.0, fade_out=0.0):
+    """Join ``part_paths`` using FFmpeg xfade (+ acrossfade when audio exists)."""
+    overlaps = effective_overlaps(durations, transition, transition_duration)
+    fps_str = f"{float(fps):.6f}".rstrip("0").rstrip(".") or "30"
+    scale_part = (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+        if width > 0 and height > 0 else "setsar=1,"
+    )
+    filters = []
+    for i in range(len(part_paths)):
+        # setpts= before fps= — FFmpeg 7.1 clears frame_rate to 1/0 after setpts=,
+        # while xfade requires CFR with a matching 1/fps timebase.
+        filters.append(
+            f"[{i}:v]{scale_part}setpts=PTS-STARTPTS,fps={fps_str},format=yuv420p[v{i}]"
+        )
+        if has_audio:
+            filters.append(f"[{i}:a]aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}]")
+
+    cur_v = "[v0]"
+    cur_a = "[a0]"
+    cumulative = float(durations[0])
+    for i in range(1, len(part_paths)):
+        ov = overlaps[i - 1]
+        next_v = f"[vx{i}]"
+        if ov >= 0.05 and transition != "none":
+            offset = max(0.0, cumulative - ov)
+            filters.append(
+                f"{cur_v}[v{i}]xfade=transition={transition}:duration={ov:.3f}:offset={offset:.3f}{next_v}"
+            )
+        else:
+            filters.append(f"{cur_v}[v{i}]concat=n=2:v=1:a=0{next_v}")
+        cur_v = next_v
+
+        if has_audio:
+            next_a = f"[ax{i}]"
+            if ov >= 0.05 and transition != "none":
+                filters.append(f"{cur_a}[a{i}]acrossfade=d={ov:.3f}:c1=tri:c2=tri{next_a}")
+            else:
+                filters.append(f"{cur_a}[a{i}]concat=n=2:v=0:a=1{next_a}")
+            cur_a = next_a
+        cumulative += float(durations[i]) - ov
+
+    vf, af = _fade_filters(cumulative, fade_in, fade_out)
+    if vf:
+        filters.append(f"{cur_v}{','.join(vf)}[vout]")
+        cur_v = "[vout]"
+    if has_audio and af:
+        filters.append(f"{cur_a}{','.join(af)}[aout]")
+        cur_a = "[aout]"
+
+    cmd = ["ffmpeg", "-y"]
+    for p in part_paths:
+        cmd.extend(["-i", p])
+    cmd.extend(["-filter_complex", ";".join(filters), "-map", cur_v])
+    if has_audio:
+        cmd.extend(["-map", cur_a])
+    cmd.extend([
+        *video_encode_args(QUALITY_FAST),
+        *(_audio_codec_args() if has_audio else []),
+        *METADATA_SCRUB, "-movflags", "+faststart", out_path,
+    ])
+    return cmd
+
+
+def _join_parts(part_paths, segments, out_path, workdir, runner,
+                transition="none", transition_duration=DEFAULT_TRANSITION_DURATION,
+                fade_in=0.0, fade_out=0.0):
+    """Join already-cut ``part_paths`` via concat demuxer or xfade+fades."""
+    use_xfade = transition != "none" and len(part_paths) > 1
+    use_fades = fade_in > 0 or fade_out > 0
+    if not use_xfade:
+        if len(part_paths) == 1:
+            joined = part_paths[0]
+        else:
+            list_path = os.path.join(workdir, f"temp_recut_concat_{uuid.uuid4().hex[:8]}.txt")
+            joined = os.path.join(workdir, f"temp_recut_joined_{uuid.uuid4().hex[:8]}.mp4") if use_fades else out_path
+            try:
+                with open(list_path, "w") as f:
+                    for part in part_paths:
+                        f.write(f"file '{os.path.abspath(part)}'\n")
+                runner(concat_command(list_path, joined))
+            finally:
+                if os.path.exists(list_path):
+                    os.remove(list_path)
+        if not use_fades:
+            if joined != out_path:
+                shutil.move(joined, out_path)
+            return out_path
+        probed = _probe_media(joined)
+        dur = probed[0] if (probed and probed[0] > 0) else total_duration(segments)
+        has_audio = probed[1] if probed else True
+        try:
+            runner(apply_fades_command(joined, dur, has_audio, fade_in, fade_out, out_path))
+        finally:
+            if joined not in part_paths and joined != out_path and os.path.exists(joined):
+                os.remove(joined)
+        return out_path
+
+    durations, audio_flags = [], []
+    fps, width, height = 30.0, 0, 0
+    for i, (part, seg) in enumerate(zip(part_paths, segments)):
+        probed = _probe_media(part)
+        if probed and probed[0] > 0:
+            dur, has_a, pfps, pw, ph = probed
+            if i == 0:
+                fps, width, height = pfps, pw, ph
+        else:
+            dur = float(seg["end"]) - float(seg["start"])
+            has_a = True
+        durations.append(dur)
+        audio_flags.append(has_a)
+    runner(xfade_concat_command(
+        part_paths, durations, all(audio_flags), transition, transition_duration,
+        out_path, fps=fps, width=width, height=height,
+        fade_in=fade_in, fade_out=fade_out,
+    ))
+    return out_path
+
+
+def run_cut_concat(input_path, segments, out_path, workdir, runner=None,
+                   transition="none", transition_duration=DEFAULT_TRANSITION_DURATION,
+                   fade_in=0.0, fade_out=0.0):
     """Cut every segment from ``input_path`` and join them into ``out_path``."""
     run = runner or _run_ffmpeg
-    if len(segments) == 1:
+    if len(segments) == 1 and fade_in <= 0 and fade_out <= 0:
         run(cut_commands(input_path, segments, [out_path])[0])
         return out_path
 
@@ -227,18 +490,15 @@ def run_cut_concat(input_path, segments, out_path, workdir, runner=None):
         os.path.join(workdir, f"temp_recut_part_{token}_{i}.mp4")
         for i in range(len(segments))
     ]
-    list_path = os.path.join(workdir, f"temp_recut_concat_{token}.txt")
     try:
         for command in cut_commands(input_path, segments, part_paths):
             run(command)
-        with open(list_path, "w") as f:
-            for part in part_paths:
-                # Absolute paths: the concat demuxer resolves relative entries
-                # against the LIST FILE's directory, not the process cwd.
-                f.write(f"file '{os.path.abspath(part)}'\n")
-        run(concat_command(list_path, out_path))
+        _join_parts(part_paths, segments, out_path, workdir, run,
+                    transition=transition,
+                    transition_duration=transition_duration,
+                    fade_in=fade_in, fade_out=fade_out)
     finally:
-        for path in part_paths + [list_path]:
+        for path in part_paths:
             if os.path.exists(path):
                 os.remove(path)
     return out_path
@@ -266,7 +526,9 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
                   reframe=False, output_format="auto", watermark=False,
                   captions_transcript=None, force_strategy=None,
                   crop_overrides=None, runner=None, renderer=None,
-                  watermarker=None, captioner=None, subtitle_band=None):
+                  watermarker=None, captioner=None, subtitle_band=None,
+                  transition="none", transition_duration=DEFAULT_TRANSITION_DURATION,
+                  fade_in=0.0, fade_out=0.0):
     """Render a recut clip. Returns (served_filename, clean_filename).
 
     - ``input_path``/``segments``: the file to cut from and the times ON THAT
@@ -283,11 +545,17 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
       source width, for scenes the user framed by hand. Source path only, for
       the same reason as ``reframe``: the canonical file is already cropped, so
       its framing can no longer be changed.
+    - ``transition`` / ``transition_duration``: optional FFmpeg xfade style
+      between adjacent segments. ``fade_in`` / ``fade_out``: intro/outro fade
+      from/to black in seconds.
 
     The renderer/watermarker/captioner hooks default to main.py's
     implementations, imported lazily so this module stays importable without
     the ML stack; tests inject fakes.
     """
+    transition, transition_duration, fade_in, fade_out = normalize_transition(
+        transition, transition_duration, fade_in, fade_out)
+    run = runner or _run_ffmpeg
     # The uuid token keeps two same-second saves of one clip from writing (and
     # then serving) the same filename; the timestamp keeps "newest derived
     # file" resolution working in _canonical_clip_file.
@@ -295,11 +563,9 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
     out_path = os.path.join(output_dir, out_name)
     work_name = f"temp_{out_name}"
     work_path = os.path.join(output_dir, work_name)
+    extra_temps = []
 
     try:
-        run_cut_concat(input_path, segments, work_path, output_dir,
-                       runner=runner)
-
         if reframe:
             if renderer is not None:
                 render = renderer  # injected fakes keep the 3-arg contract
@@ -310,9 +576,45 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
                     return main_render(i, o, f, force_strategy=force_strategy,
                                        crop_overrides=crop_overrides,
                                        subtitle_band=subtitle_band)
-            if not render(work_path, out_path, output_format):
-                raise RuntimeError("reframe failed on the recut clip")
+
+            if transition != "none" and len(segments) > 1:
+                # Reframe each segment independently before xfade so the crop
+                # never snaps mid-transition or confuses shot detection.
+                tok = uuid.uuid4().hex[:8]
+                raw_parts = [os.path.join(output_dir, f"temp_recut_raw_{tok}_{i}.mp4")
+                             for i in range(len(segments))]
+                ref_parts = [os.path.join(output_dir, f"temp_recut_ref_{tok}_{i}.mp4")
+                             for i in range(len(segments))]
+                extra_temps.extend(raw_parts + ref_parts)
+                for cmd, rp, fp in zip(cut_commands(input_path, segments, raw_parts),
+                                       raw_parts, ref_parts):
+                    run(cmd)
+                    if not render(rp, fp, output_format):
+                        raise RuntimeError("reframe failed on the recut clip")
+                _join_parts(ref_parts, segments, out_path, output_dir, run,
+                            transition=transition,
+                            transition_duration=transition_duration,
+                            fade_in=fade_in, fade_out=fade_out)
+            else:
+                run_cut_concat(input_path, segments, work_path, output_dir,
+                               runner=run)
+                if fade_in > 0 or fade_out > 0:
+                    pre_fade = os.path.join(output_dir, f"temp_prefade_{out_name}")
+                    extra_temps.append(pre_fade)
+                    if not render(work_path, pre_fade, output_format):
+                        raise RuntimeError("reframe failed on the recut clip")
+                    probed = _probe_media(pre_fade)
+                    dur = probed[0] if (probed and probed[0] > 0) else total_duration(segments)
+                    has_audio = probed[1] if probed else True
+                    run(apply_fades_command(pre_fade, dur, has_audio, fade_in, fade_out, out_path))
+                else:
+                    if not render(work_path, out_path, output_format):
+                        raise RuntimeError("reframe failed on the recut clip")
         else:
+            run_cut_concat(input_path, segments, work_path, output_dir,
+                           runner=run, transition=transition,
+                           transition_duration=transition_duration,
+                           fade_in=fade_in, fade_out=fade_out)
             shutil.move(work_path, out_path)
             # No reframe means no fresh layout sidecar; the captions would fall
             # back to the bottom on a stacked clip. Carry the input's layout
@@ -328,14 +630,16 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
         served_name = out_name
         if captions_transcript and captions_transcript.get("segments"):
             caption = captioner or _main_attr("auto_caption_clip")
-            captioned = caption(out_path, captions_transcript,
-                                0.0, total_duration(segments))
+            captioned = caption(
+                out_path, captions_transcript, 0.0,
+                total_duration(segments, transition, transition_duration))
             if captioned:
                 served_name = os.path.basename(captioned)
         return served_name, out_name
     finally:
-        if os.path.exists(work_path):
-            os.remove(work_path)
+        for path in [work_path] + extra_temps:
+            if os.path.exists(path):
+                os.remove(path)
 
 
 def _main_attr(name):

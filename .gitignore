@@ -26,6 +26,7 @@ output/
 
 # Secrets
 .env
+client_secret_*.json
 
 # Generated metadata
 *_metadata.json

@@ -295,7 +295,7 @@ Choose the BEST short clips from these shortlisted candidate windows.
 
 CLIP RULES:
 - Return only valid JSON.
-- Each clip must be {min_secs:g} to {max_secs:g} seconds long, in absolute seconds from the start of the source video.
+- Each clip must be {min_secs:g} to {max_secs:g} seconds long, in absolute seconds from the start of the source video. Never return a clip shorter than {min_secs:g} seconds (unless the entire video is shorter).
 - Stay within the candidate window boundaries.
 - THE 2-SECOND RULE: the clip MUST open on its strongest moment. If the first
   2 seconds would not stop a cold viewer from scrolling, move the start or skip the clip.

@@ -241,15 +241,15 @@ AUTO_CAPTION_STYLE = {
     "style": "karaoke",
     "alignment": "bottom",
     "font_name": "Anton",
-    "font_size": 44,
+    "font_size": 16,
     "font_color": "#FFFFFF",
     "highlight_color": "#FFE500",
     "border_color": "#000000",
-    "border_width": 4,
+    "border_width": 2,
     "effect": "pop",
     "base_opacity": 1.0,
     "uppercase": True,
-    "max_chars": 16,
+    "max_chars": 36,
     "max_duration": 1.4,
 }
 
@@ -262,9 +262,9 @@ _PRESET_BASE = {"style": "karaoke", "font_color": "#FFFFFF", "bg_opacity": 0.0,
                 "base_opacity": 1.0, "reveal": False, "shadow": 0,
                 "max_duration": 1.4}
 CAPTION_PRESETS = {
-    "default": {**_PRESET_BASE, "font_name": "Anton", "font_size": 44,
-                "highlight_color": "#FFE500", "border_width": 4, "effect": "pop",
-                "uppercase": True, "max_chars": 16},
+    "default": {**_PRESET_BASE, "font_name": "Anton", "font_size": 16,
+                "highlight_color": "#FFE500", "border_width": 2, "effect": "pop",
+                "uppercase": True, "max_chars": 36},
     # Words appear as they are spoken, yellow active word, shadow.
     "hormozi": {**_PRESET_BASE, "font_name": "Montserrat ExtraBold", "font_size": 44,
                 "highlight_color": "#FFE500", "border_width": 4, "shadow": 2,
@@ -281,10 +281,10 @@ CAPTION_PRESETS = {
                 "highlight_color": "#FFFFFF", "border_width": 5, "effect": "pop",
                 "uppercase": True, "max_chars": 1},
     # No outline, soft shadow, sentence case.
-    "clean": {**_PRESET_BASE, "font_name": "Montserrat ExtraBold", "font_size": 34,
+    "clean": {**_PRESET_BASE, "font_name": "Montserrat ExtraBold", "font_size": 15,
               "highlight_color": "#FFFFFF", "border_width": 0, "shadow": 2,
               "effect": "none", "uppercase": False, "base_opacity": 0.7,
-              "max_chars": 12},
+              "max_chars": 26},
 }
 
 # Characters per line at font size 44, per font (Anton is condensed,
@@ -294,8 +294,8 @@ _LINE_CHARS = {"Anton": 16, "Montserrat ExtraBold": 9, "Impact": 16}
 
 def line_budget(font_name, font_size):
     """max_chars that keeps one line inside the 9:16 frame at this size."""
-    size = _clamp_number(font_size, 10, 200, 44)
-    return max(6, round(_LINE_CHARS.get(font_name, 14) * 44 / size))
+    size = _clamp_number(font_size, 6, 200, 44)
+    return max(6, min(40, round(_LINE_CHARS.get(font_name, 14) * 44 / size)))
 
 
 def _ass_time(seconds):
@@ -377,9 +377,9 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
         return False
 
     # Match the SRT burn path: PlayResY 288 keeps font sizes consistent.
-    final_fontsize = int(_clamp_number(fontsize, 10, 200, 16) * 0.85)
-    if final_fontsize < 10:
-        final_fontsize = 10
+    final_fontsize = int(_clamp_number(fontsize, 6, 200, 16) * 0.85)
+    if final_fontsize < 5:
+        final_fontsize = 5
 
     align_map = {'top': 8, 'middle': 5, 'bottom': 2}
     ass_alignment = align_map.get(str(alignment).lower(), 2)
@@ -587,9 +587,9 @@ def subtitles_filter(srt_path, alignment=2, fontsize=16,
 
     # Font size scaling for ASS virtual resolution (PlayResY=288 default)
     # For vertical 1080x1920 video, we need larger text for readability
-    final_fontsize = int(_clamp_number(fontsize, 10, 200, 16) * 0.85)
-    if final_fontsize < 10:
-        final_fontsize = 10
+    final_fontsize = int(_clamp_number(fontsize, 6, 200, 16) * 0.85)
+    if final_fontsize < 5:
+        final_fontsize = 5
 
     safe_font_name = _sanitize_font_name(font_name)
     bg_opacity = _clamp_number(bg_opacity, 0.0, 1.0, 0.0)

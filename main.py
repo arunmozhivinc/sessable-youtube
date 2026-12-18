@@ -31,8 +31,8 @@ import layout_picker
 import llm_backend
 from clip_selection import (build_transcript_windows, clip_count_targets,
                             clip_duration_bounds, dedupe_overlapping,
-                            score_batches, shortlist_target,
-                            snap_clip_to_words, trim_to_best)
+                            enforce_duration_bounds, score_batches,
+                            shortlist_target, snap_clip_to_words, trim_to_best)
 from ffmpeg_utils import (video_encode_args, audio_encode_args, cut_clip, QUALITY,
                           QUALITY_FAST, METADATA_SCRUB)
 from dotenv import load_dotenv
@@ -1291,7 +1291,19 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
         return None  # silent video: nothing to caption
     try:
         import subtitles as _subs
-        style = _subs.AUTO_CAPTION_STYLE
+        style = dict(_subs.AUTO_CAPTION_STYLE)
+        raw_size = os.environ.get("AUTO_CAPTION_FONT_SIZE", "").strip()
+        if raw_size:
+            try:
+                custom_size = max(6, min(72, int(round(float(raw_size)))))
+                style["font_size"] = custom_size
+                style["max_chars"] = _subs.line_budget(style["font_name"], custom_size)
+                if custom_size <= 18:
+                    style["border_width"] = min(style["border_width"], 2)
+                if custom_size <= 12:
+                    style["border_width"] = min(style["border_width"], 1)
+            except ValueError:
+                pass
         output_dir = os.path.dirname(clip_path)
         stem = os.path.basename(clip_path)
         generation_id = int(time.time())
@@ -2094,7 +2106,8 @@ def get_viral_clips(transcript_result, video_duration):
         min_secs, max_secs = clip_duration_bounds()
         windows = build_transcript_windows(
             transcript_result, video_duration,
-            window_seconds=max(90, int(max_secs * 1.5)))
+            window_seconds=max(90, int(max_secs * 1.5)),
+            overlap_seconds=max(30, int(min_secs * 0.75)))
         print(f"   Built {len(windows)} scoring window(s).")
         costs = []
 
@@ -2189,6 +2202,9 @@ def get_viral_clips(transcript_result, video_duration):
             s["proposed"] = [s.get("start", 0), s.get("end", 0)]
             ns, ne = snap_clip_to_words(s.get("start", 0), s.get("end", 0), words, video_duration,
                                         min_duration=min_secs, max_duration=max_secs)
+            ns, ne = enforce_duration_bounds(ns, ne, video_duration,
+                                             min_duration=min_secs, max_duration=max_secs,
+                                             words=words)
             s["start"], s["end"] = ns, ne
         deduped = dedupe_overlapping(shorts)
         if len(deduped) < len(shorts):
@@ -2301,11 +2317,13 @@ def get_visual_clips(video_path, video_duration, language="en"):
         gemini_worker.raise_if_blocked(response)
         parsed = json.loads(response.text)
         shorts = parsed.get("shorts") or []
-        # Clamp to the real duration; drop anything degenerate.
+        # Clamp to the real duration and enforce the configured min/max band.
         clean = []
         for s in shorts:
-            s["start"] = max(0.0, float(s.get("start", 0)))
-            s["end"] = min(float(video_duration), float(s.get("end", 0)))
+            ns, ne = enforce_duration_bounds(
+                float(s.get("start", 0)), float(s.get("end", 0)),
+                video_duration, min_duration=v_min_secs, max_duration=v_max_secs)
+            s["start"], s["end"] = ns, ne
             if s["end"] - s["start"] >= 1.0:
                 clean.append(s)
         if not clean:

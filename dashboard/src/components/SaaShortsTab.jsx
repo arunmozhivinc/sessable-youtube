@@ -40,11 +40,16 @@ function saveCache(url, analysis, webResearch, scripts) {
   } catch { /* localStorage full */ }
 }
 
-export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uploadPostKey, uploadUserId, managed = false }) {
+export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uploadPostKey, uploadUserId, managed = false, serverKeys = null }) {
   // Managed (hosted plan): Gemini (script) + Upload-Post run server-side via the
-  // bearer token — no BYOK Gemini key needed. fal.ai + ElevenLabs stay BYOK.
+  // bearer token — no BYOK Gemini key needed. Self-host also honors server-saved keys.
+  const hasGemini = !!geminiApiKey || !!managed || !!serverKeys?.gemini?.configured;
+  const hasElevenLabs = !!elevenLabsKey || !!serverKeys?.elevenlabs?.configured;
+  const hasFal = !!falKey || !!serverKeys?.fal?.configured;
   const geminiHeader = geminiApiKey ? { 'X-Gemini-Key': geminiApiKey } : {};
-  const needsGeminiKey = !geminiApiKey && !managed;
+  const elevenHeader = elevenLabsKey ? { 'X-ElevenLabs-Key': elevenLabsKey } : {};
+  const falHeader = falKey ? { 'X-Fal-Key': falKey } : {};
+  const needsGeminiKey = !hasGemini;
   // Wizard state
   const [step, setStep] = useState(() => {
     const cache = loadCache();
@@ -122,11 +127,11 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
 
   // Fetch voices on mount
   useEffect(() => {
-    if (elevenLabsKey) {
+    if (hasElevenLabs) {
       fetchVoices();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [elevenLabsKey]);
+  }, [hasElevenLabs]);
 
   // Reset selected voice when actor gender changes
   useEffect(() => {
@@ -187,7 +192,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
   const fetchVoices = async () => {
     try {
       const res = await fetch(getApiUrl('/api/saasshorts/voices'), {
-        headers: { 'X-ElevenLabs-Key': elevenLabsKey },
+        headers: elevenHeader,
       });
       if (res.ok) {
         const data = await res.json();
@@ -264,11 +269,11 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
   };
 
   const handleGenerate = async () => {
-    if (!falKey) {
+    if (!hasFal) {
       alert('fal.ai API key required. Set it in Settings.');
       return;
     }
-    if (!elevenLabsKey) {
+    if (!hasElevenLabs) {
       alert('ElevenLabs API key required. Set it in Settings.');
       return;
     }
@@ -292,8 +297,8 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Fal-Key': falKey,
-          'X-ElevenLabs-Key': elevenLabsKey,
+          ...falHeader,
+          ...elevenHeader,
         },
         body: JSON.stringify({
           script: scriptToSend,
@@ -339,8 +344,8 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Fal-Key': falKey,
-          'X-ElevenLabs-Key': elevenLabsKey,
+          ...falHeader,
+          ...elevenHeader,
         },
         body: JSON.stringify({
           script: scriptToSend,
@@ -1014,14 +1019,14 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
 
                 <button
                   onClick={async () => {
-                    if (!falKey || !actorDescription) return;
+                    if (!hasFal || !actorDescription) return;
                     setGeneratingActors(true);
                     setActorOptions([]);
                     setSelectedActor(null);
                     try {
                       const res = await apiFetch('/api/saasshorts/actor-options', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json', 'X-Fal-Key': falKey },
+                        headers: { 'Content-Type': 'application/json', ...falHeader },
                         body: JSON.stringify({ actor_description: actorDescription, num_options: 3 }),
                       });
                       if (res.ok) {
@@ -1037,7 +1042,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
                     } catch (e) { console.error(e); }
                     finally { setGeneratingActors(false); }
                   }}
-                  disabled={generatingActors || !falKey || !actorDescription}
+                  disabled={generatingActors || !hasFal || !actorDescription}
                   className="btn-ghost mt-2 w-full py-2.5 text-sm"
                 >
                   {generatingActors ? <><Loader2 size={14} className="animate-spin" /> Generating 3 actors...</> : <><User size={14} /> {actorOptions.length > 0 ? 'Regenerate actors' : 'Generate 3 new actors'} <span className="readout">~$0.06</span></>}
@@ -1121,10 +1126,10 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
               </div>
 
               {/* Missing keys warning */}
-              {(!falKey || !elevenLabsKey) && (
+              {(!hasFal || !hasElevenLabs) && (
                 <div className="p-3 bg-warn/10 rounded-input flex items-center gap-2 text-sm text-warn">
                   <AlertCircle size={14} />
-                  {!falKey && 'fal.ai API key missing. '}{!elevenLabsKey && 'ElevenLabs API key missing. '}
+                  {!hasFal && 'fal.ai API key missing. '}{!hasElevenLabs && 'ElevenLabs API key missing. '}
                   Set them in Settings.
                 </div>
               )}
@@ -1139,7 +1144,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
                 <span>
                   Share this video in the public gallery
                   <span className="block text-xs text-muted">
-                    Your video, product name and script will be visible at openshorts.app/gallery
+                    Your video, product name and script will be saved to your video library
                   </span>
                 </span>
               </label>
@@ -1151,7 +1156,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
               </button>
               <button
                 onClick={handleGenerate}
-                disabled={!falKey || !elevenLabsKey || !selectedActor || generating}
+                disabled={!hasFal || !hasElevenLabs || !selectedActor || generating}
                 className="btn-primary px-6 py-2 text-sm"
               >
                 {generating ? (

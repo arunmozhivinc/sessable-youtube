@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Upload, Sparkles, Youtube, Instagram, Share2, ChevronDown, Check, Activity, LayoutDashboard, Settings, Plus, History, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Bot, Users, Smartphone, ExternalLink, Copy, CheckCircle2, Mail, Loader2, Download, Menu, Lock, Rocket } from 'lucide-react';
+import { Upload, Sparkles, Youtube, Instagram, Share2, ChevronDown, Check, Activity, LayoutDashboard, Settings, Plus, History, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Bot, Users, Smartphone, ExternalLink, Copy, CheckCircle2, Mail, Loader2, Download, Menu, Lock, Rocket, FolderOpen } from 'lucide-react';
 import KeyInput from './components/KeyInput';
+import YouTubeConnectCard from './components/YouTubeConnectCard';
+import LocalLibraryTab from './components/LocalLibraryTab';
 import MediaInput from './components/MediaInput';
 import McpConnectCard from './components/McpConnectCard';
 import ResultCard from './components/ResultCard';
@@ -29,7 +31,7 @@ import AutopilotTab from './components/AutopilotTab';
 import ProfileMenu from './components/ProfileMenu';
 import Modal from './components/ui/Modal';
 import { useAuth } from './contexts/AuthContext';
-import { apiFetch, apiJson, QuotaError, QUOTA_WALL_EVENT } from './lib/api';
+import { apiFetch, apiJson, getToken, QuotaError, QUOTA_WALL_EVENT } from './lib/api';
 import { track } from './lib/analytics';
 
 // Enhanced "Encryption" using XOR + Base64 with a Salt
@@ -240,7 +242,7 @@ const UserProfileSelector = ({ profiles, selectedUserId, onSelect, onConnect }) 
   );
 };
 
-const SESSION_KEY = 'openshorts_session';
+const SESSION_KEY = 'sessable_session';
 
 // The server's own explanation for a rejected/failed job, readable: FastAPI
 // answers {"detail": "..."} or {"detail": {"message": ...}}. Showing the raw
@@ -269,7 +271,11 @@ const pollJob = async (jobId) => {
 
 function App() {
   // Cloud auth/billing session (inert when billing is disabled).
-  const { billingEnabled, isManaged, isSignedIn, me, plan, refreshMe, jobRetentionSeconds, localLlm, loading: authLoading } = useAuth();
+  const { billingEnabled, isManaged, isSignedIn, me, plan, refreshMe, jobRetentionSeconds, localLlm, serverKeys: initialServerKeys, loading: authLoading } = useAuth();
+  const [serverKeys, setServerKeys] = useState(initialServerKeys || null);
+  useEffect(() => {
+    if (initialServerKeys) setServerKeys(initialServerKeys);
+  }, [initialServerKeys]);
   const [showLogin, setShowLogin] = useState(false);
   const [showTopUp, setShowTopUp] = useState(false);
   // Free plan: "want the watermark off?" once per job, when the clips land.
@@ -348,6 +354,7 @@ function App() {
     if (!Array.isArray(clips)) return [];
     return clips
       .map((clip, index) => ({ clip, index }))
+      .filter(({ clip }) => !clip?.deleted)
       .sort((a, b) => {
         const sa = Number.isFinite(a.clip?.predicted_score) ? a.clip.predicted_score : -1;
         const sb = Number.isFinite(b.clip?.predicted_score) ? b.clip.predicted_score : -1;
@@ -388,6 +395,11 @@ function App() {
 
   // Silent-success "saved" states for the settings key inputs (design.md: no alert popups)
   const [elevenLabsSaved, setElevenLabsSaved] = useState(false);
+  // Direct self-hosted YouTube OAuth status + post-callback banner.
+  const [youtubeStatus, setYoutubeStatus] = useState(null);
+  const [youtubeNotice, setYoutubeNotice] = useState(null);
+  // Streaming upload progress for large local videos: { pct, loaded, total } | null.
+  const [uploadProgress, setUploadProgress] = useState(null);
   const [falSaved, setFalSaved] = useState(false);
 
   // Sync state for original video playback
@@ -548,6 +560,44 @@ function App() {
     s.timer = setTimeout(flushClipState, 2000);
   };
 
+  const handleYouTubeUploaded = (index, record) => {
+    setResults((prev) => {
+      if (!prev?.clips?.[index]) return prev;
+      const clips = prev.clips.slice();
+      clips[index] = { ...clips[index], youtube_upload: record, upload_status: 'uploaded' };
+      return { ...prev, clips };
+    });
+  };
+
+  // Persist a self-hosted API key on the local server (.config/local_keys.json)
+  // so it never re-prompts across browser sessions, ports, or Docker restarts.
+  const saveServerKey = async (provider, value) => {
+    if (billingEnabled || !value) return;
+    try {
+      const updated = await apiJson('/api/local-keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ [provider]: value }),
+      });
+      setServerKeys(updated);
+    } catch { /* fallback to localStorage already saved */ }
+  };
+
+  const openLocalProject = async (projectJobId) => {
+    const data = await apiJson(`/api/library/${projectJobId}/open`, { method: 'POST' });
+    flushClipState();
+    setProjectState(null);
+    setNoSource(!data.source_available);
+    setJobId(data.job_id);
+    setResults(data.result || null);
+    setLogs(['📂 Opened saved project from local library.']);
+    setLogTimes([Date.now() / 1000]);
+    setProcessingMedia(data.source_available ? { type: 'server', payload: `/api/source/${data.job_id}` } : null);
+    setQualityGate(null);
+    setStatus('complete');
+    setActiveTab('dashboard');
+  };
+
   // A recut replaced the clip's server file with a fresh render (burned layers
   // reset), so update the results, the reopened-project state and the synced
   // per-clip edit state, and let the ResultCard remount from the new file.
@@ -663,7 +713,7 @@ function App() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `openshorts_clips_${(jobId || '').slice(0, 8)}.zip`;
+      a.download = `sessable_clips_${(jobId || '').slice(0, 8)}.zip`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -885,8 +935,19 @@ function App() {
   // `keysMissing` now means "self-host BYOK keys missing" — it never fires on hosted.
   // A self-hosted server running the moment picker on a local LLM
   // (LLM_BASE_URL) does not need a Gemini key for the core pipeline.
-  const geminiOk = !!apiKey || !!localLlm;
-  const keysMissing = !billingEnabled && (!geminiOk || !uploadPostKey);
+  // Fetch direct YouTube connection status in self-hosted mode.
+  useEffect(() => {
+    if (billingEnabled) return;
+    apiFetch('/api/youtube/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (d) setYoutubeStatus(d); })
+      .catch(() => {});
+  }, [billingEnabled]);
+
+  const geminiOk = !!apiKey || !!serverKeys?.gemini?.configured || !!localLlm;
+  // Upload-Post is optional: clips generate with Gemini/local LLM alone, and
+  // YouTube can be connected directly in Settings without Upload-Post.
+  const keysMissing = !billingEnabled && !geminiOk;
   const needsPlan = billingEnabled && !isManaged;   // hosted, signed-out or no active plan/trial
 
   // Fresh sign-up: Clip Generator tutorial (AuthContext set os_show_clip_tutorial
@@ -953,7 +1014,7 @@ function App() {
   // dropped so a reload does not keep forcing the tab.
   const [autopilotConnected, setAutopilotConnected] = useState(false);
   useEffect(() => {
-    const DEEP_LINK_TABS = ['autopilot', 'history', 'settings', 'thumbnails', 'dashboard', 'saasshorts'];
+    const DEEP_LINK_TABS = ['autopilot', 'history', 'library', 'settings', 'thumbnails', 'dashboard', 'saasshorts'];
     const apply = () => {
       const hash = window.location.hash || '';
       if (!hash.startsWith('#app?')) return;
@@ -962,6 +1023,12 @@ function App() {
       if (!tab || !DEEP_LINK_TABS.includes(tab)) return;  // e.g. #app?tutorial=1
       setActiveTab(tab);
       if (tab === 'autopilot' && params.get('connected') === '1') setAutopilotConnected(true);
+      if (tab === 'settings' && params.get('yt') === 'connected') {
+        setYoutubeNotice({ type: 'ok', text: 'YouTube account connected. You can now upload clips with one click.' });
+        apiFetch('/api/youtube/status').then((r) => (r.ok ? r.json() : null)).then((d) => { if (d) setYoutubeStatus(d); }).catch(() => {});
+      } else if (tab === 'settings' && params.get('yt_error')) {
+        setYoutubeNotice({ type: 'err', text: `YouTube sign-in failed: ${params.get('yt_error')}` });
+      }
       try { window.history.replaceState(null, '', '#app'); } catch (_) { /* ignore */ }
     };
     apply();
@@ -1121,6 +1188,7 @@ function App() {
     setNoSource(false);
     setPartialJob(null);
     setFirstVideoJob(false);
+    setUploadProgress(null);
 
     try {
       let body;
@@ -1140,6 +1208,10 @@ function App() {
         auto_hook_style: data.autoHook ? (data.autoHookStyle || 'pill') : null,
         // 'auto' is the server default, so only a deliberate choice travels.
         layouts: data.layout && data.layout !== 'auto' ? data.layout : null,
+        language: data.language && data.language !== 'auto' ? data.language : null,
+        captions: data.captions === false ? '0' : null,
+        caption_font_size: data.captionFontSize ? String(data.captionFontSize) : null,
+        no_blur_bars: data.noBlurBars ? '1' : '0',
         // Set when the user took the quota wall's "clip the first N minutes"
         // offer: the server reserves N minutes and cuts the source to them.
         max_minutes: data.maxMinutes || null,
@@ -1147,6 +1219,7 @@ function App() {
         source_start: data.sourceStart ?? null,
         source_end: data.sourceEnd ?? null,
       };
+      const cleanAdvanced = Object.fromEntries(Object.entries(advanced).filter(([, v]) => v != null));
 
       if (data.type === 'url') {
         headers['Content-Type'] = 'application/json';
@@ -1155,7 +1228,7 @@ function App() {
           acknowledged: !!data.acknowledged,
           output_format: data.outputFormat || 'auto',
           force_low_quality: forceLowQuality,
-          ...Object.fromEntries(Object.entries(advanced).filter(([, v]) => v != null)),
+          ...cleanAdvanced,
         });
       } else if (data.type === 'thumbnail_session') {
         // Handover from Thumbnail Studio (issue #68): the video and transcript
@@ -1165,17 +1238,57 @@ function App() {
           thumbnail_session_id: data.payload,
           acknowledged: !!data.acknowledged,
           output_format: data.outputFormat || 'auto',
-          ...Object.fromEntries(Object.entries(advanced).filter(([, v]) => v != null)),
+          ...cleanAdvanced,
         });
       } else {
-        const formData = new FormData();
-        formData.append('file', data.payload);
-        formData.append('acknowledged', data.acknowledged ? 'true' : 'false');
-        formData.append('output_format', data.outputFormat || 'auto');
-        for (const [k, v] of Object.entries(advanced)) {
-          if (v != null) formData.append(k, v);
-        }
-        body = formData;
+        // Stream local files via POST /api/uploads + PUT /api/uploads/{id} so
+        // multi-GB movies show real upload progress and don't spool through multipart.
+        const file = data.payload;
+        setLogs([`Uploading ${file.name} (${(file.size / (1024 * 1024)).toFixed(0)} MB)…`]);
+        setLogTimes([Date.now() / 1000]);
+        setUploadProgress({ pct: 0, loaded: 0, total: file.size || 0 });
+        const slot = await apiJson('/api/uploads', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: file.name }),
+        });
+        await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('PUT', getApiUrl(`/api/uploads/${encodeURIComponent(slot.upload_id)}`));
+          const tok = getToken();
+          if (tok) xhr.setRequestHeader('Authorization', `Bearer ${tok}`);
+          xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable) {
+              setUploadProgress({
+                pct: Math.min(100, Math.round((ev.loaded / ev.total) * 100)),
+                loaded: ev.loaded,
+                total: ev.total,
+              });
+            }
+          };
+          xhr.onload = () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve();
+            } else {
+              let detail = xhr.responseText || `Upload failed (HTTP ${xhr.status})`;
+              try { detail = JSON.parse(xhr.responseText).detail || detail; } catch (_) { /* keep raw */ }
+              reject(new Error(detail));
+            }
+          };
+          xhr.onerror = () => reject(new Error('Network error while uploading video.'));
+          xhr.send(file);
+        });
+        setUploadProgress(null);
+        setLogs((l) => [...l, 'Upload complete. Starting process…']);
+        setLogTimes((t) => [...t, Date.now() / 1000]);
+        headers['Content-Type'] = 'application/json';
+        body = JSON.stringify({
+          upload_id: slot.upload_id,
+          acknowledged: !!data.acknowledged,
+          output_format: data.outputFormat || 'auto',
+          ...cleanAdvanced,
+        });
       }
 
       const res = await apiFetch('/api/process', { method: 'POST', headers, body });
@@ -1207,6 +1320,7 @@ function App() {
       refreshMe();
 
     } catch (e) {
+      setUploadProgress(null);
       if (e instanceof QuotaError) {
         setStatus('idle');
         refreshMe();
@@ -1288,6 +1402,8 @@ function App() {
   // wraps to two lines in a 5-up bar on a 360px phone.
   const navItems = [
     { id: 'dashboard', ord: '01', icon: LayoutDashboard, label: 'Clip Generator', short: 'clips', primary: true },
+    // Self-hosted: browse, edit, and upload clips saved permanently under output/.
+    ...(!billingEnabled ? [{ id: 'library', ord: '02', icon: FolderOpen, label: 'Saved Clips', short: 'saved', primary: true }] : []),
     // Cloud only: it runs on the managed pipeline and the Upload-Post connection.
     ...(billingEnabled ? [{ id: 'autopilot', ord: '02', icon: Rocket, label: 'Autopilot', short: 'autopilot', isNew: true }] : []),
     { id: 'saasshorts', ord: '03', icon: Sparkles, label: 'AI Shorts', short: 'ai shorts', byok: true, primary: true },
@@ -1358,11 +1474,11 @@ function App() {
   // entirely — an unlabelled 80px rail ate a fifth of a phone screen.
   const Sidebar = () => (
     <div className="hidden md:flex w-20 lg:w-64 bg-paper2 border-r border-rule flex-col h-full shrink-0 transition-all duration-300">
-      <a href="#app" onClick={() => goToTab('dashboard')} className="p-6 flex items-center gap-3" title="openshorts home">
+      <a href="#app" onClick={() => goToTab('dashboard')} className="p-6 flex items-center gap-3" title="sessable home">
         <div className="w-8 h-8 bg-paper3 rounded-input flex items-center justify-center shrink-0 overflow-hidden border border-rule">
-          <img src="/logo-openshorts.png" alt="Logo" className="w-full h-full object-cover" />
+          <img src="/logo-sessable.svg" alt="Logo" className="w-full h-full object-cover" />
         </div>
-        <span className="font-display lowercase text-lg text-ink hidden lg:block">openshorts</span>
+        <span className="font-display lowercase text-lg text-ink hidden lg:block">sessable</span>
       </a>
 
       <nav className="flex-1 px-4 py-4 space-y-1">
@@ -1416,9 +1532,9 @@ function App() {
         <div className="flex items-center justify-between px-5 h-14 border-b border-rule shrink-0">
           <a href="#app" className="flex items-center gap-2.5" onClick={() => goToTab('dashboard')}>
             <div className="w-7 h-7 bg-paper3 rounded-input overflow-hidden border border-rule shrink-0">
-              <img src="/logo-openshorts.png" alt="" className="w-full h-full object-cover" />
+              <img src="/logo-sessable.svg" alt="" className="w-full h-full object-cover" />
             </div>
-            <span className="font-display lowercase text-lg text-ink">openshorts</span>
+            <span className="font-display lowercase text-lg text-ink">sessable</span>
           </a>
           <button
             onClick={() => setNavOpen(false)}
@@ -1526,7 +1642,7 @@ function App() {
               <Menu size={20} />
             </button>
             <span data-tutorial="nav-clips" className="md:hidden font-display lowercase text-base text-ink truncate">
-              {activeNav?.label || 'openshorts'}
+              {activeNav?.label || 'sessable'}
             </span>
             {status !== 'idle' && (
               <button
@@ -1583,11 +1699,7 @@ function App() {
               >
                 <AlertTriangle size={12} />
                 <span className="hidden md:inline">
-                  {!geminiOk && !uploadPostKey
-                    ? 'Gemini & Upload-Post keys missing'
-                    : !geminiOk
-                      ? 'Gemini API Key Missing'
-                      : 'Upload-Post API Key Missing'}
+                  Gemini API Key Missing
                 </span>
                 <span className="md:hidden">keys missing</span>
               </button>
@@ -1603,11 +1715,7 @@ function App() {
               <div className="min-w-0">
                 <span className="font-medium text-ink">Required API keys missing.</span>{' '}
                 <span className="text-muted">
-                  {!geminiOk && !uploadPostKey
-                    ? 'Set your Gemini and Upload-Post API keys to use OpenShorts.'
-                    : !geminiOk
-                      ? 'Set your Gemini API key to use OpenShorts.'
-                      : 'Set your Upload-Post API key to use OpenShorts.'}
+                  Set your Gemini API key in Settings to start generating clips.
                 </span>
               </div>
             </div>
@@ -1707,7 +1815,17 @@ function App() {
                 </div>
               ) : (
                 <>
-              <KeyInput onKeySet={setApiKey} savedKey={apiKey} />
+              <KeyInput
+                onKeySet={async (k) => { setApiKey(k); await saveServerKey('gemini', k); }}
+                savedKey={apiKey}
+                serverStatus={serverKeys?.gemini || null}
+              />
+
+              <YouTubeConnectCard
+                status={youtubeStatus}
+                onStatusChange={setYoutubeStatus}
+                notice={youtubeNotice}
+              />
 
               <div className="card p-4 sm:p-6 mt-8">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
@@ -1715,13 +1833,13 @@ function App() {
                     <div className="w-9 h-9 rounded-input bg-paper3 flex items-center justify-center shrink-0">
                       <Share2 size={16} className="text-brass" />
                     </div>
-                    <h2 className="text-base font-medium text-ink lowercase">Social Integration</h2>
+                    <h2 className="text-base font-medium text-ink lowercase">Social Integration (Upload-Post)</h2>
                   </div>
-                  <span className="badge-warn">Required</span>
+                  <span className="readout">Optional</span>
                 </div>
                 <p className="text-xs text-muted mb-6 leading-relaxed">
-                  Required to publish your clips to TikTok, Instagram Reels, and YouTube Shorts via <strong>Upload-Post</strong>.
-                  Includes a <strong>free tier</strong> (no credit card required).
+                  Optional: only needed if you want to auto-post to TikTok or Instagram Reels via <strong>Upload-Post</strong>.
+                  Not required to generate clips or upload directly to YouTube above.
                 </p>
                 <div className="space-y-4">
                   <label className="block text-sm text-muted">Upload-Post API Key</label>
@@ -1789,9 +1907,10 @@ function App() {
                       placeholder="sk_..."
                     />
                     <button
-                      onClick={() => {
+                      onClick={async () => {
                         if (elevenLabsKey) {
                           localStorage.setItem('elevenLabsKey_v1', encrypt(elevenLabsKey));
+                          await saveServerKey('elevenlabs', elevenLabsKey);
                           setElevenLabsSaved(true);
                           setTimeout(() => setElevenLabsSaved(false), 2000);
                         }
@@ -1801,6 +1920,11 @@ function App() {
                       {elevenLabsSaved ? <><Check size={12} /> saved</> : 'Save'}
                     </button>
                   </div>
+                  {serverKeys?.elevenlabs?.configured && (
+                    <p className="text-xs text-ok flex items-center gap-1.5">
+                      <Check size={12} /> Saved on server ({serverKeys.elevenlabs.preview}) — won&apos;t ask again.
+                    </p>
+                  )}
                   <div className="text-xs text-muted leading-relaxed">
                     Get your API key from ElevenLabs to enable video translation.
                     <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -1847,9 +1971,10 @@ function App() {
                       placeholder="fal_..."
                     />
                     <button
-                      onClick={() => {
+                      onClick={async () => {
                         if (falKey) {
                           localStorage.setItem('falKey_v1', encrypt(falKey));
+                          await saveServerKey('fal', falKey);
                           setFalSaved(true);
                           setTimeout(() => setFalSaved(false), 2000);
                         }
@@ -1859,6 +1984,11 @@ function App() {
                       {falSaved ? <><Check size={12} /> saved</> : 'Save'}
                     </button>
                   </div>
+                  {serverKeys?.fal?.configured && (
+                    <p className="text-xs text-ok flex items-center gap-1.5">
+                      <Check size={12} /> Saved on server ({serverKeys.fal.preview}) — won&apos;t ask again.
+                    </p>
+                  )}
                   <div className="text-xs text-muted leading-relaxed">
                     Get your API key from fal.ai to enable AI actor video generation.
                     <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -1883,7 +2013,7 @@ function App() {
 
           {/* View: SaaS Shorts */}
           {activeTab === 'saasshorts' && (
-            <SaaShortsTab geminiApiKey={apiKey} elevenLabsKey={elevenLabsKey} falKey={falKey} uploadPostKey={uploadPostKey} uploadUserId={uploadUserId} managed={isManaged} />
+            <SaaShortsTab geminiApiKey={apiKey} elevenLabsKey={elevenLabsKey} falKey={falKey} uploadPostKey={uploadPostKey} uploadUserId={uploadUserId} managed={isManaged} serverKeys={serverKeys} />
           )}
 
           {/* View: AI Agent */}
@@ -2036,6 +2166,15 @@ function App() {
             </div>
           )}
 
+          {/* View: Saved Local Clips Library (self-hosted) */}
+          {activeTab === 'library' && !billingEnabled && (
+            <LocalLibraryTab
+              youtubeStatus={youtubeStatus}
+              onOpenYouTubeSettings={() => goToTab('settings')}
+              onOpenProjectInStudio={openLocalProject}
+            />
+          )}
+
           {/* View: History */}
           {activeTab === 'history' && (
             <div className="h-full overflow-y-auto custom-scrollbar animate-fade">
@@ -2051,6 +2190,7 @@ function App() {
               uploadPostKey={uploadPostKey}
               uploadUserId={uploadUserId}
               managed={isManaged}
+              hasServerGemini={!!serverKeys?.gemini?.configured}
               onCreateClips={(sessionId) => {
                 setActiveTab('dashboard');
                 // The Studio source is the user's own upload, published to their
@@ -2157,6 +2297,27 @@ function App() {
                         paid plans skip the line →
                       </button>
                     )}
+                  </div>
+                )}
+
+                {/* Streaming upload progress bar for large local video files */}
+                {status === 'processing' && uploadProgress && (
+                  <div className="mb-4 rounded-card border border-rule bg-paper2 px-4 py-3 space-y-2">
+                    <div className="flex items-center justify-between text-xs text-ink2">
+                      <span className="flex items-center gap-2">
+                        <Loader2 size={13} className="animate-spin text-brass" />
+                        Uploading video…
+                      </span>
+                      <span className="readout">
+                        {uploadProgress.pct}% ({(uploadProgress.loaded / (1024 * 1024)).toFixed(0)} / {(uploadProgress.total / (1024 * 1024)).toFixed(0)} MB)
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-paper3 overflow-hidden">
+                      <div
+                        className="h-full bg-brass transition-all duration-150"
+                        style={{ width: `${uploadProgress.pct}%` }}
+                      />
+                    </div>
                   </div>
                 )}
 
@@ -2406,6 +2567,10 @@ function App() {
                           jobId={jobId}
                           onEditClip={(index) => setEditingClip(index)}
                           onReframeClip={(index) => setReframingClip(index)}
+                          onRerendered={handleClipRerendered}
+                          youtubeStatus={youtubeStatus}
+                          onOpenYouTubeSettings={() => goToTab('settings')}
+                          onYouTubeUploaded={handleYouTubeUploaded}
                           onUpgrade={isManaged ? openUpsell : null}
                           initialState={projectState?.clips?.find((c) => c.index === i) || null}
                           onStateChange={handleClipStateChange}
@@ -2415,6 +2580,7 @@ function App() {
                           geminiApiKey={apiKey}
                           elevenLabsKey={elevenLabsKey}
                           isManaged={isManaged}
+                          serverKeys={serverKeys}
                           connectedPlatforms={(userProfiles.find((p) => p.username === uploadUserId) || userProfiles[0])?.connected ?? null}
                           onConnectSocials={isManaged ? handleConnectSocials : null}
                           onPlay={(time) => handleClipPlay(time)}
@@ -2459,11 +2625,7 @@ function App() {
         isOpen={showKeyModal}
         onClose={() => setShowKeyModal(false)}
         eyebrow="SETUP"
-        title={!geminiOk && !uploadPostKey
-          ? 'Required API Keys Missing'
-          : !geminiOk
-            ? 'Gemini API Key Required'
-            : 'Upload-Post API Key Required'}
+        title="Gemini API Key Required"
         footer={
           <div className="flex gap-3">
             <button
@@ -2483,7 +2645,7 @@ function App() {
       >
         <div className="space-y-4">
           <p className="text-sm text-muted">
-            OpenShorts needs both a <strong className="text-ink2">Gemini</strong> API key and an <strong className="text-ink2">Upload-Post</strong> API key. Both have free tiers.
+            Sessable needs a <strong className="text-ink2">Gemini</strong> API key (free tier available) to analyze your video and pick clips.
           </p>
 
           {/* Gemini block */}
@@ -2518,7 +2680,7 @@ function App() {
           <div className={`rounded-input p-4 space-y-2 border ${!uploadPostKey ? 'border-rule2' : 'border-rule opacity-70'}`}>
             <p className="text-xs font-medium text-ink flex items-center gap-2">
               {uploadPostKey ? <Check size={12} className="text-ok" /> : <AlertTriangle size={12} className="text-warn" />}
-              Upload-Post API Key {uploadPostKey && <span className="text-ok">— set</span>}
+              Upload-Post API Key (Optional — TikTok / Instagram) {uploadPostKey && <span className="text-ok">— set</span>}
             </p>
             {!uploadPostKey && (
               <>

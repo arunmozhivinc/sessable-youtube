@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Download, Share2, Instagram, Youtube, Video, AlertCircle, Loader2, Copy, Check, Wand2, Type, Calendar, Languages, FileText, Link2, Scissors, Crosshair, TrendingUp } from 'lucide-react';
-import { getApiUrl } from '../config';
+import { Download, Share2, Instagram, Youtube, Video, AlertCircle, Loader2, Copy, Check, Wand2, Type, Calendar, Languages, FileText, Link2, Scissors, Crosshair, TrendingUp, Blend, ExternalLink } from 'lucide-react';
+import { getApiUrl, withParam } from '../config';
 import { apiFetch } from '../lib/api';
 import { track } from '../lib/analytics';
 import SubtitleModal from './SubtitleModal';
 import HookModal from './HookModal';
 import TranslateModal from './TranslateModal';
+import TransitionModal from './TransitionModal';
 import Modal from './ui/Modal';
 import SegmentedControl from './ui/SegmentedControl';
 import WatermarkModal, { watermarkNoticeDismissed } from './WatermarkModal';
@@ -63,7 +64,7 @@ function formatDuration(clip) {
     return `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
 }
 
-export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onUpgrade = null }) {
+export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, geminiApiKey, elevenLabsKey, isManaged, serverKeys = null, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onRerendered = null, onUpgrade = null, youtubeStatus = null, onOpenYouTubeSettings = null, onYouTubeUploaded = null }) {
     const [showModal, setShowModal] = useState(false);
     // The "why" line is clamped to two lines so cards in a row stay level;
     // when it overflows, a hover (desktop) or tap (touch) shows the whole
@@ -93,7 +94,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
         do { prev = f; f = f.replace(/^subtitled_\d+_/, '').replace(/^hooked_\d+_/, '').replace(/^hook_/, ''); } while (f !== prev);
         return f;
     };
-    const originalVideoUrl = getApiUrl((clip.video_url || '').replace(/[^/]+$/, stripBurns((clip.video_url || '').split('/').pop())));
+    const originalVideoUrl = getApiUrl((clip.video_url || '').replace(/[^/]+$/, () => encodeURIComponent(stripBurns((clip.video_url || '').split('/').pop()))));
     const [currentVideoUrl, setCurrentVideoUrl] = useState(getApiUrl(clip.video_url));
     // Where the <video> element pulls its bytes from. The clips are archived to
     // R2 anyway, and R2 egress is free and edge-served, while /videos is served
@@ -240,7 +241,46 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     const [isTranslating, setIsTranslating] = useState(false);
     const [showHookModal, setShowHookModal] = useState(false);
     const [showTranslateModal, setShowTranslateModal] = useState(false);
+    const [showTransitionModal, setShowTransitionModal] = useState(false);
     const [editError, setEditError] = useState(null);
+    const [ytUploading, setYtUploading] = useState(false);
+    const [ytUpload, setYtUpload] = useState(clip.youtube_upload || null);
+
+    useEffect(() => {
+        if (clip.youtube_upload) setYtUpload(clip.youtube_upload);
+    }, [clip.youtube_upload]);
+
+    const handleDirectYouTubeUpload = async (overrides = {}) => {
+        if (!youtubeStatus?.connected) {
+            onOpenYouTubeSettings?.();
+            return;
+        }
+        setYtUploading(true);
+        setEditError(null);
+        try {
+            const res = await apiFetch('/api/youtube/upload', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    job_id: jobId,
+                    clip_index: index,
+                    title: overrides.title || clip.video_title_for_youtube_short || clip.title || undefined,
+                    description: overrides.description !== undefined
+                        ? overrides.description
+                        : (clip.video_description_for_instagram || clip.video_description_for_tiktok || ''),
+                    privacy_status: overrides.privacy_status || undefined,
+                }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.detail || `YouTube upload failed (HTTP ${res.status})`);
+            setYtUpload(data);
+            onYouTubeUploaded?.(index, data);
+        } catch (e) {
+            setEditError(e.message || 'YouTube upload failed');
+        } finally {
+            setYtUploading(false);
+        }
+    };
 
     const [clipDuration, setClipDuration] = useState(() => {
         const secs = clipDurationSeconds(clip);
@@ -323,10 +363,10 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
         setEditError(null);
         try {
             const apiKey = geminiApiKey || localStorage.getItem('gemini_key');
+            const hasServerGemini = !!serverKeys?.gemini?.configured;
 
-            // Managed (paid) users get the Gemini key resolved server-side;
-            // only BYOK/self-host needs a local key.
-            if (!apiKey && !isManaged) {
+            // Managed (paid) or server-configured users get Gemini resolved server-side.
+            if (!apiKey && !isManaged && !hasServerGemini) {
                 throw new Error("Gemini API Key is missing. Please set it in Settings.");
             }
             const geminiHeaders = apiKey ? { 'X-Gemini-Key': apiKey } : {};
@@ -632,9 +672,10 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
         setEditError(null);
         try {
             const apiKey = elevenLabsKey;
-            console.log('[Translate] API Key available:', !!apiKey);
+            const hasServerEleven = !!serverKeys?.elevenlabs?.configured;
+            console.log('[Translate] API Key available:', !!apiKey || hasServerEleven);
 
-            if (!apiKey) {
+            if (!apiKey && !hasServerEleven) {
                 throw new Error("ElevenLabs API Key is missing. Please set it in Settings.");
             }
 
@@ -651,7 +692,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'X-ElevenLabs-Key': apiKey
+                    ...(apiKey ? { 'X-ElevenLabs-Key': apiKey } : {})
                 },
                 body: JSON.stringify(requestBody)
             });
@@ -787,9 +828,16 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
         : currentVideoUrl;
 
     const durationReadout = formatDuration(clip);
+    const isUploaded = !!(ytUpload?.video_id || clip.upload_status === 'uploaded');
+    const editedSinceUpload = !!(isUploaded && ytUpload?.filename && serverVideoFile && ytUpload.filename !== serverVideoFile);
 
     return (
-        <div className="card overflow-hidden flex flex-col md:flex-row group hover:border-rule2 transition-colors animate-fade md:min-h-[420px]" style={{ animationDelay: `${index * 0.1}s` }}>
+        <div
+            className={`card overflow-hidden flex flex-col md:flex-row group hover:border-rule2 transition-colors animate-fade md:min-h-[420px] ${
+                isUploaded ? '!border-ok/40 bg-[color-mix(in_oklab,var(--color-ok)_4%,var(--color-paper-2))]' : ''
+            }`}
+            style={{ animationDelay: `${index * 0.1}s` }}
+        >
             {/* Left: Video Preview — 9:16 column matching the fixed card height */}
             {/* A full-width 9:16 preview on a phone is ~640px tall on its own,
                 which pushed the title, captions and every action off-screen.
@@ -845,7 +893,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     {Number.isFinite(clip.predicted_score) && (
                         <span
                             className="bg-black/70 font-mono text-micro uppercase px-2 py-1 rounded-full flex items-center gap-1"
-                            title="openshorts' prediction of how well this clip will perform, from 0 to 100"
+                            title="Sessable's prediction of how well this clip will perform, from 0 to 100"
                         >
                             <TrendingUp size={11} className="shrink-0 text-muted" />
                             <span className="text-muted">viral</span>
@@ -889,7 +937,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                                 ref={whyRef}
                                 className={`text-xs text-muted leading-snug line-clamp-2 break-words ${whyClamped ? 'cursor-pointer' : ''}`}
                                 onClick={() => whyClamped && setWhyOpen(v => !v)}
-                                aria-label="why openshorts picked this moment"
+                                aria-label="why Sessable picked this moment"
                             >
                                 {clip.why}
                             </p>
@@ -904,6 +952,16 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                         </div>
                     )}
                     <div className="flex flex-wrap gap-1.5">
+                        {!isManaged && (
+                            isUploaded ? (
+                                <span className="badge-ok">
+                                    <Check size={10} /> uploaded{ytUpload?.privacy_status ? ` · ${ytUpload.privacy_status}` : ''}
+                                </span>
+                            ) : (
+                                <span className="badge-warn">not uploaded</span>
+                            )
+                        )}
+                        {editedSinceUpload && <span className="badge-brass">edited since upload</span>}
                         {durationReadout && <span className="readout bg-paper3 px-2 py-0.5 rounded-full shrink-0">{durationReadout}</span>}
                         {resolution && <span className="readout bg-paper3 px-2 py-0.5 rounded-full shrink-0">{resolution}</span>}
                         <span className="readout bg-paper3 px-2 py-0.5 rounded-full shrink-0">#shorts</span>
@@ -957,6 +1015,23 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     </div>
                 )}
 
+                {ytUpload?.url && (
+                    <div className="mb-3 px-3 py-2 rounded-input text-xs text-ok bg-[color-mix(in_oklab,var(--color-ok)_10%,transparent)] flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 truncate">
+                            <Check size={14} className="shrink-0" />
+                            uploaded to youtube ({ytUpload.privacy_status})
+                        </span>
+                        <a
+                            href={ytUpload.studio_url || ytUpload.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 underline shrink-0 hover:opacity-80"
+                        >
+                            open <ExternalLink size={11} />
+                        </a>
+                    </div>
+                )}
+
                 {/* Actions Footer */}
                 <div className="grid grid-cols-[repeat(auto-fill,minmax(104px,1fr))] gap-2 mt-auto pt-4 border-t border-rule">
                     {onEditClip && (
@@ -978,6 +1053,14 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                             reframing
                         </button>
                     )}
+
+                    <button
+                        onClick={() => setShowTransitionModal(true)}
+                        className={QUIET_BTN}
+                    >
+                        <Blend size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />
+                        transitions
+                    </button>
 
                     <button
                         onClick={handleAutoEdit}
@@ -1014,6 +1097,22 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                         {isTranslating ? <Loader2 size={16} className="animate-spin text-brass shrink-0" /> : <Languages size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />}
                         {isTranslating ? 'translating…' : 'dub voice'}
                     </button>
+
+                    {!isManaged && onOpenYouTubeSettings && (
+                        <button
+                            onClick={() => handleDirectYouTubeUpload()}
+                            disabled={ytUploading}
+                            title={youtubeStatus?.connected
+                                ? `1-click upload to ${youtubeStatus.channel?.title || 'YouTube'} (${youtubeStatus.default_privacy || 'private'})`
+                                : 'Connect your YouTube account in Settings'}
+                            className="flex flex-col items-center justify-center gap-1 py-2.5 sm:py-2 px-1 rounded-input border border-red-500/40 bg-red-500/10 hover:bg-red-500/20 text-[11px] leading-none lowercase text-red-200 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+                        >
+                            {ytUploading
+                                ? <Loader2 size={16} className="animate-spin shrink-0" />
+                                : <Youtube size={16} className="text-red-400 shrink-0" />}
+                            {ytUploading ? 'uploading…' : youtubeStatus?.connected ? (ytUpload?.video_id ? 're-upload yt' : 'upload yt') : 'connect yt'}
+                        </button>
+                    )}
 
                     <button
                         onClick={() => setShowModal(true)}
@@ -1217,6 +1316,21 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 jobId={jobId}
                 clipIndex={index}
                 existingHook={activeLayers.hook}
+                initialStyle={clip.caption_style || null}
+            />
+
+            <TransitionModal
+                isOpen={showTransitionModal}
+                onClose={() => setShowTransitionModal(false)}
+                jobId={jobId}
+                clipIndex={index}
+                onOpenClipEditor={onEditClip ? () => onEditClip(index) : null}
+                onApplied={(data) => {
+                    if (data.new_video_url) {
+                        setCurrentVideoUrl(withParam(getApiUrl(data.new_video_url), 't', Date.now()));
+                    }
+                    onRerendered?.(index, data);
+                }}
             />
 
             <HookModal
@@ -1240,7 +1354,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 onTranslate={handleTranslate}
                 isProcessing={isTranslating}
                 videoUrl={currentVideoUrl}
-                hasApiKey={!!elevenLabsKey}
+                hasApiKey={!!elevenLabsKey || !!serverKeys?.elevenlabs?.configured}
             />
 
             {showWatermarkModal && (

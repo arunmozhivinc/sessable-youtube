@@ -25,7 +25,8 @@ from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
+from urllib.parse import urlencode
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, RedirectResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel
 from s3_uploader import upload_job_artifacts, list_all_clips, upload_actor_to_s3, list_actor_gallery, upload_video_to_gallery, list_video_gallery
@@ -33,6 +34,8 @@ import recut
 import layout_ranges
 import watermarked
 import media_auth
+import youtube_upload
+import local_secrets
 
 load_dotenv()
 
@@ -45,7 +48,7 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 # Configuration
 # Default to 1 if not set, but user can set higher for powerful servers
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "5"))
-MAX_FILE_SIZE_MB = 2048  # 2GB limit
+MAX_FILE_SIZE_MB = int(os.environ.get("MAX_FILE_SIZE_MB", "10240"))  # 10GB default
 
 # How TikTok receives our uploads. MEDIA_UPLOAD lands the video in the user's
 # TikTok drafts so they finish the post inside TikTok's own editor; DIRECT_POST
@@ -58,10 +61,11 @@ MAX_FILE_SIZE_MB = 2048  # 2GB limit
 TIKTOK_POST_MODE = os.environ.get("TIKTOK_POST_MODE", "MEDIA_UPLOAD").strip()
 # Ceiling for the working directory once it lives on a persistent volume: the
 # age-based sweep alone can't stop a burst of long videos from filling the disk.
-# 0 disables the cap.
-OUTPUT_MAX_GB = int(os.environ.get("OUTPUT_MAX_GB", "25"))
+# Self-hosted defaults to 0 (keep saved local clips indefinitely until deleted).
+_billing_flag = os.environ.get("BILLING_ENABLED", "").lower() in ("1", "true", "yes")
+OUTPUT_MAX_GB = int(os.environ.get("OUTPUT_MAX_GB", "40" if _billing_flag else "0"))
 # Same idea for source uploads, which are the biggest single files on disk.
-UPLOADS_MAX_GB = int(os.environ.get("UPLOADS_MAX_GB", "15"))
+UPLOADS_MAX_GB = int(os.environ.get("UPLOADS_MAX_GB", "30" if _billing_flag else "0"))
 # Pre-flight quality gate: warn before processing a YouTube source below this
 # height (0 disables). Only applies to URLs; uploads are whatever the user gave.
 QUALITY_GATE_MIN_HEIGHT = int(os.environ.get("QUALITY_GATE_MIN_HEIGHT", "720"))
@@ -84,11 +88,12 @@ CHILD_ENV_DENYLIST = frozenset({
     "SMTP_USER", "SMTP_PASSWORD",
     "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
     "GOOGLE_CLIENT_SECRET",
+    "YOUTUBE_CLIENT_SECRET",
     "AGENTLEDGER_API_KEY",
     "MANAGED_UPLOAD_POST_API_KEY", "MANAGED_GEMINI_API_KEY", "UPLOAD_POST_API_KEY",
     "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY",
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
-    "OPENPANEL_CLIENT_SECRET", "ELEVENLABS_API_KEY",
+    "OPENPANEL_CLIENT_SECRET", "ELEVENLABS_API_KEY", "FAL_KEY",
 })
 
 
@@ -125,12 +130,11 @@ for _stream in (sys.stdout, sys.stderr):
 # self-hosted BYOK app does today (no extra dependencies required).
 BILLING_ENABLED = os.environ.get("BILLING_ENABLED", "").lower() in ("1", "true", "yes")
 
-# Job/file retention (issue #46). Self-host defaults to 24h: the 1h sweep kept
-# deleting finished projects under users who never touched their env, and the
-# OUTPUT_MAX_GB / UPLOADS_MAX_GB caps below already bound the disk. Cloud keeps
-# the tight default because clips are archived to R2 as soon as a job finishes.
+# Job/file retention (issue #46). Self-host defaults to 0 (keep saved local
+# clips permanently on disk until the user deletes them from the Library).
+# Cloud keeps the 1h default because clips are archived to R2 on completion.
 JOB_RETENTION_SECONDS = int(
-    os.environ.get("JOB_RETENTION_SECONDS", "3600" if BILLING_ENABLED else "86400")
+    os.environ.get("JOB_RETENTION_SECONDS", "3600" if BILLING_ENABLED else "0")
 )
 # The retained download of a URL job (--keep-original) is the one artifact that
 # is a full copy of someone else's video rather than something we made, so it
@@ -183,7 +187,7 @@ async def resolve_gemini(request: Request) -> Optional[str]:
     header = request.headers.get("X-Gemini-Key")
     if header:
         return header
-    return os.environ.get("GEMINI_API_KEY")
+    return local_secrets.get_key("gemini") or None
 
 
 async def resolve_upload_post(request: Request, body_key: Optional[str] = None):
@@ -205,7 +209,7 @@ async def resolve_upload_post(request: Request, body_key: Optional[str] = None):
             return managed_keys.upload_post_key(), user.upload_post_profile
         return None, None
     header = request.headers.get("X-Upload-Post-Key")
-    key = header or body_key or os.environ.get("UPLOAD_POST_API_KEY")
+    key = header or body_key or local_secrets.get_key("upload_post") or None
     return key, None
 
 
@@ -1280,13 +1284,33 @@ def _restyle_captions(video_path, transcript, start, end, style,
         return None
 
 
-def _recut_captioner(clip):
+def _recut_captioner(clip, job=None):
     """perform_recut's ``captioner`` for a clip whose captions were styled
-    in the modal, or None for the default look. Edited words are not carried:
-    their timings belong to the previous cut."""
+    in the modal (or given a per-job AUTO_CAPTION_FONT_SIZE), or None for the
+    default look. Edited words are not carried: their timings belong to the
+    previous cut."""
     style = clip.get('caption_style')
     if not style:
-        return None
+        raw_sz = ((job or {}).get('env') or {}).get('AUTO_CAPTION_FONT_SIZE')
+        if not raw_sz:
+            return None
+        try:
+            from subtitles import AUTO_CAPTION_STYLE, line_budget
+            sz = max(6, min(72, int(round(float(raw_sz)))))
+            bw = AUTO_CAPTION_STYLE["border_width"]
+            if sz <= 18:
+                bw = min(bw, 2)
+            if sz <= 12:
+                bw = min(bw, 1)
+            style = {
+                **AUTO_CAPTION_STYLE,
+                "position": AUTO_CAPTION_STYLE["alignment"],
+                "font_size": sz,
+                "max_chars": line_budget(AUTO_CAPTION_STYLE["font_name"], sz),
+                "border_width": bw,
+            }
+        except Exception:
+            return None
     return lambda path, transcript, start, end: _restyle_captions(
         path, transcript, start, end, style)
 
@@ -1833,6 +1857,8 @@ def _upload_job_id(filename: str) -> str:
 
 def _sweep_expired_job_dirs(now):
     """Drop job dirs older than JOB_RETENTION_SECONDS, except live jobs."""
+    if JOB_RETENTION_SECONDS <= 0:
+        return
     for job_id in os.listdir(OUTPUT_DIR):
         # Not a job: the thumbnails dir backs a StaticFiles mount, so
         # deleting it would 500 every /thumbnails request until reboot.
@@ -1855,6 +1881,8 @@ def _sweep_expired_job_dirs(now):
 def _sweep_expired_uploads(now):
     """Drop source uploads older than JOB_RETENTION_SECONDS, except the source
     of a job that is still queued or running."""
+    if JOB_RETENTION_SECONDS <= 0:
+        return
     for filename in os.listdir(UPLOAD_DIR):
         file_path = os.path.join(UPLOAD_DIR, filename)
         try:
@@ -1936,7 +1964,9 @@ def _sweep_retained_sources(now=None):
     the user's own file and ages out with the job like everything else. Yields
     the job ids it emptied. A no-op unless the knob is set below the job clock.
     """
-    if SOURCE_RETENTION_SECONDS >= JOB_RETENTION_SECONDS:
+    if SOURCE_RETENTION_SECONDS <= 0 or (
+        JOB_RETENTION_SECONDS > 0 and SOURCE_RETENTION_SECONDS >= JOB_RETENTION_SECONDS
+    ):
         return
     now = time.time() if now is None else now
     for job_id in os.listdir(OUTPUT_DIR):
@@ -1987,7 +2017,8 @@ async def cleanup_jobs():
             try:
                 saas_expired = [
                     jid for jid, jdata in list(saas_jobs.items())
-                    if jdata.get("status") in ("completed", "failed")
+                    if JOB_RETENTION_SECONDS > 0
+                    and jdata.get("status") in ("completed", "failed")
                     and jdata.get("output_dir")
                     and os.path.isdir(jdata["output_dir"])
                     and now - os.path.getmtime(jdata["output_dir"]) > JOB_RETENTION_SECONDS
@@ -2696,6 +2727,13 @@ app = FastAPI(lifespan=lifespan)
 if BILLING_ENABLED:
     cloud.setup_sync(app)
 
+# Sessable Clean SaaS Engine (MIT permissible alternative)
+try:
+    from sessable_saas import setup_sessable_saas
+    setup_sessable_saas(app)
+except Exception as _saas_err:
+    print(f"ℹ️ Sessable SaaS module skipped ({_saas_err})")
+
 # MCP server (/mcp): the pipeline as agent-callable tools. Works in both modes —
 # cloud requires an osk_ API key, self-host keeps BYOK (see mcp_server.py).
 import mcp_server as _mcp_server
@@ -3262,14 +3300,21 @@ async def health_ready():
 
 @app.get("/api/config")
 async def get_config():
+    import clip_selection
+    clip_min_default, clip_max_default = clip_selection.clip_duration_bounds()
     return {
         "youtubeUrlEnabled": not DISABLE_YOUTUBE_URL,
-        "billingEnabled": BILLING_ENABLED,
+        "billingEnabled": BILLING_ENABLED or bool(os.environ.get("SESSABLE_SAAS_ENABLED", "0").lower() in ("1", "true")),
+        "platformName": "Sessable",
         "googleAuthEnabled": bool(BILLING_ENABLED and cloud.settings.google_auth_enabled),
         "jobRetentionSeconds": JOB_RETENTION_SECONDS,
         # Self-host only: tells the dashboard the Gemini key is optional
         # because the moment picker runs on an OpenAI-compatible server.
         "localLlm": None if BILLING_ENABLED else llm_backend.describe(),
+        "maxUploadMb": MAX_FILE_SIZE_MB,
+        "serverKeys": None if BILLING_ENABLED else local_secrets.get_status(),
+        "defaultClipMinSeconds": clip_min_default,
+        "defaultClipMaxSeconds": clip_max_default,
     }
 
 async def _probe_youtube_quality(url: str) -> dict:
@@ -3625,6 +3670,9 @@ async def process_endpoint(
     max_minutes: Optional[str] = Form(None),
     source_start: Optional[str] = Form(None),
     source_end: Optional[str] = Form(None),
+    language: Optional[str] = Form(None),
+    caption_font_size: Optional[str] = Form(None),
+    no_blur_bars: Optional[str] = Form(None),
 ):
     api_key = await resolve_gemini(request)
     if not api_key and not (llm_backend.active() and not BILLING_ENABLED):
@@ -3659,6 +3707,9 @@ async def process_endpoint(
         max_minutes = body.get("max_minutes")
         source_start = body.get("source_start")
         source_end = body.get("source_end")
+        language = body.get("language")
+        caption_font_size = body.get("caption_font_size")
+        no_blur_bars = body.get("no_blur_bars")
 
     # Normalize output format (auto = keep pipeline default).
     if output_format not in ("vertical", "horizontal", "square"):
@@ -3809,6 +3860,22 @@ async def process_endpoint(
         env["AUTO_CAPTIONS"] = "0"
         print(f"[captions] job={job_id} auto-captions off")
 
+    cap_size = _gen_control(caption_font_size, "caption_font_size", 6, 72, integer=True)
+    if cap_size is not None:
+        env["AUTO_CAPTION_FONT_SIZE"] = str(cap_size)
+        print(f"[captions] job={job_id} font_size={cap_size}")
+
+    if no_blur_bars is not None and str(no_blur_bars).lower() in ("1", "true", "yes"):
+        env["NO_BLUR_BARS"] = "1"
+        print(f"[reframe] job={job_id} no_blur_bars=1")
+
+    lang_val = str(language or "").strip().lower()
+    if lang_val and lang_val != "auto":
+        if not re.fullmatch(r"[a-z]{2,3}", lang_val):
+            raise HTTPException(status_code=400, detail="language must be a 2-3 letter ISO code (e.g. en)")
+        env["WHISPER_LANGUAGE"] = lang_val
+        print(f"[asr] job={job_id} language={lang_val}")
+
     input_path = None
     if url:
         # Keep the downloaded source inside the job dir: the clip editor's
@@ -3932,6 +3999,34 @@ async def process_endpoint(
         env["DOWNLOAD_SKIP_STATICS"] = "1"
     else:
         env.pop("DOWNLOAD_SKIP_STATICS", None)
+    if not partial and not BILLING_ENABLED:
+        rng = _parse_source_range(source_start, source_end)
+        if rng is not None:
+            r_start_raw, r_end_raw = rng
+            try:
+                r_start = max(0.0, float(r_start_raw)) if r_start_raw not in (None, "") else 0.0
+                r_end = float(r_end_raw) if r_end_raw not in (None, "") else None
+            except (TypeError, ValueError):
+                _discard_rejected_source(input_path, job_output_dir,
+                                         upload_slot=upload_slot, upload_id=upload_id)
+                raise HTTPException(status_code=400, detail="source_start/source_end must be numbers (seconds)")
+            if r_end is None and input_path:
+                r_end = _media_duration_seconds(input_path)
+            if r_end is not None and r_end > 0:
+                if r_end <= r_start or (r_end - r_start) < max(15, MIN_SOURCE_SECONDS):
+                    _discard_rejected_source(input_path, job_output_dir,
+                                             upload_slot=upload_slot, upload_id=upload_id)
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Selected range must be at least {max(15, MIN_SOURCE_SECONDS)}s long.")
+                partial = {
+                    "start_seconds": r_start,
+                    "end_seconds": r_end,
+                    "processed_minutes": max(1, math.ceil((r_end - r_start) / 60.0)),
+                    "chosen": True,
+                }
+            elif r_start > 0:
+                env["SOURCE_START_SECONDS"] = f"{r_start:.3f}"
     if partial:
         # main.py cuts the source down to this many minutes before anything
         # reads it, so the whole pipeline (and the editor) sees a short video.
@@ -4472,6 +4567,8 @@ async def edit_clip(
 
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
+        _recover_jobs_from_disk()
+    if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
     job = jobs[req.job_id]
@@ -4810,18 +4907,28 @@ async def get_clip_edl(job_id: str, clip_index: int, request: Request):
         base_name = os.path.basename(json_files[0]).replace('_metadata.json', '')
         current_file = _canonical_clip_file(output_dir, base_name, clip_index)
 
-    total = recut.total_duration(segments)
+    recipe = clip.get('recipe') or {}
+    rec_transition = recipe.get('transition') or 'none'
+    rec_transition_dur = float(recipe.get('transition_duration', recut.DEFAULT_TRANSITION_DURATION))
+    rec_fade_in = float(recipe.get('fade_in', 0.0))
+    rec_fade_out = float(recipe.get('fade_out', 0.0))
+    total = recut.total_duration(segments, rec_transition, rec_transition_dur)
     return {
         "job_id": job_id,
         "clip_index": clip_index,
         "title": clip.get('video_title_for_youtube_short') or '',
         "segments": segments,
-        "framing": (clip.get('recipe') or {}).get('framing') or 'auto',
+        "framing": recipe.get('framing') or 'auto',
+        "transition": rec_transition,
+        "transition_duration": rec_transition_dur,
+        "fade_in": rec_fade_in,
+        "fade_out": rec_fade_out,
         "canonical_range": canonical_range,
         "duration": total,
         "current_file": current_file,
         "has_captions": bool(re.match(r'^subtitled_\d+_',
                                       watermarked.clean_name(current_file))),
+        "caption_style": clip.get("caption_style"),
         "words": words_out,
         "source": {
             "available": bool(source_path),
@@ -4852,6 +4959,11 @@ class RerenderRequest(BaseModel):
     # None = inherit the recipe's framing (so plain trims keep the look);
     # 'auto' resets to the classifier; 'full'/'track' force a layout.
     framing: Optional[str] = None
+    # Optional cut transition (FFmpeg xfade name or 'none') and intro/outro fades.
+    transition: Optional[str] = None
+    transition_duration: Optional[float] = None
+    fade_in: Optional[float] = None
+    fade_out: Optional[float] = None
 
 
 # Manual framing -> reframe-engine strategy. 'full' shows the whole source
@@ -4883,6 +4995,8 @@ async def rerender_clip(req: RerenderRequest, request: Request):
     """
     await require_managed_entitlement(request)
     await _ensure_job_files(req.job_id, request)
+    if req.job_id not in jobs:
+        _recover_jobs_from_disk()
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
@@ -4962,12 +5076,24 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                     "The source video is no longer on the server, so segments "
                     "must stay within the original clip range."))
 
-    total = recut.total_duration(segments)
+    prev_recipe = clip.get('recipe') or {}
+    try:
+        transition, transition_duration, fade_in, fade_out = recut.normalize_transition(
+            prev_recipe.get('transition', 'none') if req.transition is None else req.transition,
+            prev_recipe.get('transition_duration', recut.DEFAULT_TRANSITION_DURATION) if req.transition_duration is None else req.transition_duration,
+            prev_recipe.get('fade_in', 0.0) if req.fade_in is None else req.fade_in,
+            prev_recipe.get('fade_out', 0.0) if req.fade_out is None else req.fade_out,
+        )
+    except recut.RecutError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    total = recut.total_duration(segments, transition, transition_duration)
     rerender_minutes = _cloud_config.EDITOR_ACTION_MINUTES if BILLING_ENABLED else 0
     reservation_id = await reserve_managed_action(
         request, rerender_minutes, req.job_id, "rerender")
 
-    v_transcript = (recut.virtual_transcript(transcript, segments)
+    v_transcript = (recut.virtual_transcript(
+                        transcript, segments, transition, transition_duration)
                     if req.reapply_captions else None)
 
     def run_recut():
@@ -4978,17 +5104,21 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                     segments, canonical_range['start'], canonical_range['end']),
                 output_dir=output_dir, clean_name=clean_name,
                 reframe=False, captions_transcript=v_transcript,
-                captioner=_recut_captioner(clip))
+                captioner=_recut_captioner(clip, job),
+                transition=transition, transition_duration=transition_duration,
+                fade_in=fade_in, fade_out=fade_out)
         return recut.perform_recut(
             input_path=source_path, segments=segments,
             output_dir=output_dir, clean_name=clean_name,
             reframe=True, output_format=data.get('output_format', 'auto'),
             force_strategy=force_strategy,
             captions_transcript=v_transcript,
-            captioner=_recut_captioner(clip),
+            captioner=_recut_captioner(clip, job),
             # Trim the source's own subtitles only when ours go back on.
             subtitle_band=(data.get('source_subtitle_band')
-                           if v_transcript else None))
+                           if v_transcript else None),
+            transition=transition, transition_duration=transition_duration,
+            fade_in=fade_in, fade_out=fade_out)
 
     try:
         loop = asyncio.get_event_loop()
@@ -5000,6 +5130,13 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                       "canonical_range": canonical_range}
         if framing != 'auto':
             new_recipe["framing"] = framing
+        if transition != 'none':
+            new_recipe["transition"] = transition
+            new_recipe["transition_duration"] = transition_duration
+        if fade_in > 0:
+            new_recipe["fade_in"] = fade_in
+        if fade_out > 0:
+            new_recipe["fade_out"] = fade_out
         # Covering range, deliberately not segments[0]/segments[-1]: segments
         # may legally be out of source order, and downstream consumers only
         # need a sane positive window (the recipe is the real timeline).
@@ -5038,6 +5175,10 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
             "new_video_url": new_video_url,
             "recipe": new_recipe,
             "framing": framing,
+            "transition": transition,
+            "transition_duration": transition_duration,
+            "fade_in": fade_in,
+            "fade_out": fade_out,
             "start": new_start,
             "end": new_end,
             "duration": total,
@@ -5260,6 +5401,8 @@ async def reframe_clip(req: ReframeRequest, request: Request):
     """
     await require_managed_entitlement(request)
     await _ensure_job_files(req.job_id, request)
+    if req.job_id not in jobs:
+        _recover_jobs_from_disk()
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
@@ -5513,6 +5656,8 @@ async def generate_effects_config(
 
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
+        _recover_jobs_from_disk()
+    if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
     job = jobs[req.job_id]
@@ -5630,6 +5775,8 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
     await require_managed_entitlement(request)
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
+        _recover_jobs_from_disk()
+    if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     
     # Reload job data from disk just in case metadata was updated
@@ -5659,10 +5806,13 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
     # Recut clips concatenate several source segments, so their caption window
     # is not the flat start..end range — restyle against the clip-relative
     # remapped transcript instead.
-    recipe_segments = (clip_data.get('recipe') or {}).get('segments')
+    recipe = clip_data.get('recipe') or {}
+    recipe_segments = recipe.get('segments')
     if recipe_segments:
-        sub_transcript = recut.virtual_transcript(transcript, recipe_segments)
-        sub_start, sub_end = 0.0, recut.total_duration(recipe_segments)
+        rec_tr = recipe.get('transition') or 'none'
+        rec_tr_dur = float(recipe.get('transition_duration') or 0.0)
+        sub_transcript = recut.virtual_transcript(transcript, recipe_segments, rec_tr, rec_tr_dur)
+        sub_start, sub_end = 0.0, recut.total_duration(recipe_segments, rec_tr, rec_tr_dur)
     else:
         sub_transcript = transcript
         sub_start = clip_data.get('start', 0)
@@ -5860,6 +6010,8 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
     await require_managed_entitlement(request)
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
+        _recover_jobs_from_disk()
+    if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
@@ -5924,6 +6076,8 @@ class HookRequest(BaseModel):
 async def add_hook(req: HookRequest, request: Request):
     await require_managed_entitlement(request)
     await _ensure_job_files(req.job_id, request)
+    if req.job_id not in jobs:
+        _recover_jobs_from_disk()
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -6078,10 +6232,13 @@ async def translate_clip(
     x_elevenlabs_key: Optional[str] = Header(None, alias="X-ElevenLabs-Key")
 ):
     """Translate a video clip to a different language using ElevenLabs dubbing."""
-    if not x_elevenlabs_key:
+    elevenlabs_key = x_elevenlabs_key or ("" if BILLING_ENABLED else local_secrets.get_key("elevenlabs"))
+    if not elevenlabs_key:
         raise HTTPException(status_code=400, detail="Missing X-ElevenLabs-Key header")
 
     await _ensure_job_files(req.job_id, request)
+    if req.job_id not in jobs:
+        _recover_jobs_from_disk()
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -6127,7 +6284,7 @@ async def translate_clip(
                 video_path=input_path,
                 output_path=output_path,
                 target_language=req.target_language,
-                api_key=x_elevenlabs_key,
+                api_key=elevenlabs_key,
                 source_language=req.source_language,
             )
 
@@ -6264,9 +6421,527 @@ async def _check_social_post_rate(request):
     times.append(now)
 
 
+# ---- Direct YouTube OAuth + single-click upload (self-hosted only) ----------
+
+class YouTubeConfigRequest(BaseModel):
+    client_id: Optional[str] = None
+    client_secret: Optional[str] = None
+    default_privacy: Optional[str] = None
+
+
+class YouTubeDisconnectRequest(BaseModel):
+    clear_credentials: bool = False
+
+
+class YouTubeUploadRequest(BaseModel):
+    job_id: str
+    clip_index: int
+    title: Optional[str] = None
+    description: Optional[str] = None
+    privacy_status: Optional[str] = None
+    tags: Optional[List[str]] = None
+    is_short: Optional[bool] = None
+
+
+def _require_selfhost_youtube():
+    if BILLING_ENABLED:
+        raise HTTPException(
+            status_code=403,
+            detail="Direct single-channel YouTube OAuth is only enabled in self-hosted mode.",
+        )
+
+
+def _request_origin(request: Request) -> str:
+    return request.headers.get("origin") or request.headers.get("referer") or ""
+
+
+@app.get("/api/youtube/status")
+async def youtube_status(request: Request):
+    _require_selfhost_youtube()
+    return youtube_upload.get_status(base_url=str(request.base_url))
+
+
+@app.post("/api/youtube/config")
+async def youtube_save_config(req: YouTubeConfigRequest, request: Request):
+    _require_selfhost_youtube()
+    try:
+        return youtube_upload.save_config(
+            client_id=req.client_id,
+            client_secret=req.client_secret,
+            default_privacy=req.default_privacy,
+            base_url=str(request.base_url),
+        )
+    except youtube_upload.YouTubeError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+
+
+@app.get("/api/youtube/auth-url")
+async def youtube_auth_url(request: Request):
+    _require_selfhost_youtube()
+    try:
+        url = youtube_upload.build_auth_url(
+            base_url=str(request.base_url),
+            return_origin=_request_origin(request),
+        )
+        return {"url": url}
+    except youtube_upload.YouTubeError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+
+
+@app.get("/api/youtube/callback")
+async def youtube_callback(
+    request: Request,
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+):
+    _require_selfhost_youtube()
+    if error:
+        origin = youtube_upload.pop_state_origin(state or "")
+        qs = urlencode({"tab": "settings", "yt_error": error})
+        return RedirectResponse(f"{origin}/#app?{qs}", status_code=302)
+    if not code or not state:
+        origin = youtube_upload.pop_state_origin(state or "")
+        qs = urlencode({"tab": "settings", "yt_error": "Missing authorization code"})
+        return RedirectResponse(f"{origin}/#app?{qs}", status_code=302)
+    try:
+        origin, _channel = await youtube_upload.exchange_code(code, state)
+        qs = urlencode({"tab": "settings", "yt": "connected"})
+        return RedirectResponse(f"{origin}/#app?{qs}", status_code=302)
+    except youtube_upload.YouTubeError as e:
+        origin = youtube_upload.sanitize_return_origin("")
+        qs = urlencode({"tab": "settings", "yt_error": str(e)[:200]})
+        return RedirectResponse(f"{origin}/#app?{qs}", status_code=302)
+
+
+@app.post("/api/youtube/disconnect")
+async def youtube_disconnect(request: Request, req: Optional[YouTubeDisconnectRequest] = None):
+    _require_selfhost_youtube()
+    clear = bool(req.clear_credentials) if req else False
+    return await youtube_upload.disconnect(clear_credentials=clear, base_url=str(request.base_url))
+
+
+@app.post("/api/youtube/upload")
+async def youtube_upload_clip(req: YouTubeUploadRequest, request: Request):
+    _require_selfhost_youtube()
+    await _ensure_job_files(req.job_id, request)
+    if req.job_id not in jobs:
+        _recover_jobs_from_disk()
+    if req.job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+    job = jobs[req.job_id]
+    await _assert_job_owner(request, job)
+
+    output_dir = os.path.join(OUTPUT_DIR, req.job_id)
+    json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
+    data = None
+    if json_files:
+        try:
+            with open(json_files[0], "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = None
+
+    clips = (job.get("result") or {}).get("clips") or []
+    meta_clips = (data or {}).get("shorts") or []
+    if req.clip_index < 0 or (req.clip_index >= len(clips) and req.clip_index >= len(meta_clips)):
+        raise HTTPException(status_code=404, detail="Clip not found")
+    clip = clips[req.clip_index] if req.clip_index < len(clips) else meta_clips[req.clip_index]
+
+    raw_url = clip.get("video_url") or ""
+    filename = os.path.basename(raw_url.split("?")[0].split("/")[-1]) if raw_url else ""
+    if not filename and json_files:
+        base_name = os.path.basename(json_files[0]).replace("_metadata.json", "")
+        filename = _canonical_clip_file(output_dir, base_name, req.clip_index)
+    file_path = os.path.join(output_dir, filename) if filename else ""
+    if not file_path or not os.path.isfile(file_path):
+        raise HTTPException(status_code=404, detail="Clip video file not found")
+
+    final_title = (
+        req.title
+        or clip.get("video_title_for_youtube_short")
+        or clip.get("title")
+        or f"Clip {req.clip_index + 1}"
+    )
+    final_desc = (
+        req.description
+        if req.description is not None
+        else (clip.get("video_description_for_instagram")
+              or clip.get("video_description_for_tiktok")
+              or clip.get("description")
+              or "")
+    )
+    fmt = (data or {}).get("output_format") or "vertical"
+    dur = float(clip.get("end") or 0) - float(clip.get("start") or 0)
+    is_short = (fmt == "vertical" and (dur <= 0 or dur <= 180)) if req.is_short is None else bool(req.is_short)
+
+    try:
+        result = await youtube_upload.upload_video(
+            file_path=file_path,
+            title=final_title,
+            description=final_desc,
+            privacy_status=req.privacy_status,
+            tags=req.tags,
+            is_short=is_short,
+        )
+    except youtube_upload.YouTubeError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+
+    record = {
+        "video_id": result["video_id"],
+        "url": result["url"],
+        "studio_url": result["studio_url"],
+        "privacy_status": result["privacy_status"],
+        "uploaded_at": result["uploaded_at"],
+        "filename": filename,
+    }
+    if req.clip_index < len(clips):
+        clips[req.clip_index]["youtube_upload"] = record
+        clips[req.clip_index]["upload_status"] = "uploaded"
+    if data and req.clip_index < len(meta_clips):
+        meta_clips[req.clip_index]["youtube_upload"] = record
+        meta_clips[req.clip_index]["upload_status"] = "uploaded"
+        try:
+            with open(json_files[0], "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception:
+            pass
+    return {**result, "filename": filename}
+
+
+# ---- Self-hosted local API keys & saved-clips library -----------------------
+
+class LocalKeysRequest(BaseModel):
+    gemini: Optional[str] = None
+    elevenlabs: Optional[str] = None
+    fal: Optional[str] = None
+    upload_post: Optional[str] = None
+
+
+class LocalClipUpdateRequest(BaseModel):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    upload_status: Optional[str] = None  # "ready" | "uploaded"
+
+
+@app.get("/api/local-keys/status")
+async def local_keys_status():
+    _require_selfhost_youtube()
+    return local_secrets.get_status()
+
+
+@app.post("/api/local-keys")
+async def local_keys_save(req: LocalKeysRequest):
+    _require_selfhost_youtube()
+    return local_secrets.set_keys({
+        "gemini": req.gemini,
+        "elevenlabs": req.elevenlabs,
+        "fal": req.fal,
+        "upload_post": req.upload_post,
+    })
+
+
+def _clip_status_flags(clip: dict, current_filename: str):
+    yt = clip.get("youtube_upload") if isinstance(clip.get("youtube_upload"), dict) else None
+    manual = str(clip.get("upload_status") or "").strip().lower()
+    is_uploaded = bool((yt and yt.get("video_id")) or manual == "uploaded")
+    edited_after = bool(
+        is_uploaded and yt and yt.get("filename")
+        and current_filename and yt.get("filename") != current_filename
+    )
+    return ("uploaded" if is_uploaded else "ready"), edited_after
+
+
+def _human_project_title(base_name: str, job_id: str) -> str:
+    # Strip leading "<job_id>_" prefix that uploaded files carry.
+    stem = base_name
+    prefix = f"{job_id}_"
+    if stem.startswith(prefix):
+        stem = stem[len(prefix):]
+    return stem.replace("_", " ").strip() or job_id[:8]
+
+
+@app.get("/api/library")
+async def list_local_library():
+    """List every generated project and clip saved locally under output/."""
+    _require_selfhost_youtube()
+    _recover_jobs_from_disk()
+    thumbs_name = os.path.basename(THUMBNAILS_DIR)
+    projects = []
+    total_clips = 0
+    uploaded_clips = 0
+
+    try:
+        entries = os.listdir(OUTPUT_DIR)
+    except FileNotFoundError:
+        entries = []
+
+    for job_id in entries:
+        if job_id == thumbs_name or job_id.startswith("."):
+            continue
+        job_path = os.path.join(OUTPUT_DIR, job_id)
+        if not os.path.isdir(job_path):
+            continue
+        if os.path.isfile(os.path.join(job_path, _RESUME_FILE)):
+            continue
+        json_files = glob.glob(os.path.join(job_path, "*_metadata.json"))
+        if not json_files:
+            continue
+        meta_path = json_files[0]
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+
+        base_name = os.path.basename(meta_path).replace("_metadata.json", "")
+        raw_clips = data.get("shorts") or []
+        clip_items = []
+        proj_uploaded = 0
+        proj_size = 0
+        newest_mtime = os.path.getmtime(meta_path)
+
+        for idx, clip in enumerate(raw_clips):
+            if clip.get("deleted"):
+                continue
+            raw_url = clip.get("video_url") or ""
+            fname = os.path.basename(raw_url.split("?")[0].split("/")[-1]) if raw_url else ""
+            if not fname or not os.path.isfile(os.path.join(job_path, fname)):
+                fname = _canonical_clip_file(job_path, base_name, idx)
+            fpath = os.path.join(job_path, fname)
+            if not os.path.isfile(fpath):
+                continue
+
+            try:
+                st = os.stat(fpath)
+                fsize = st.st_size
+                fmtime = st.st_mtime
+            except OSError:
+                fsize, fmtime = 0, newest_mtime
+            proj_size += fsize
+            if fmtime > newest_mtime:
+                newest_mtime = fmtime
+
+            status, edited_after = _clip_status_flags(clip, fname)
+            if status == "uploaded":
+                proj_uploaded += 1
+
+            start_s = float(clip.get("start") or 0)
+            end_s = float(clip.get("end") or 0)
+            recipe = clip.get("recipe") or {}
+            if recipe.get("segments"):
+                dur_s = recut.total_duration(
+                    recipe["segments"],
+                    recipe.get("transition") or "none",
+                    float(recipe.get("transition_duration") or 0.0),
+                )
+            else:
+                dur_s = max(0.0, round(end_s - start_s, 1))
+
+            clip_items.append({
+                "job_id": job_id,
+                "clip_index": idx,
+                "title": clip.get("video_title_for_youtube_short") or clip.get("title") or f"Clip {idx + 1}",
+                "video_title_for_youtube_short": clip.get("video_title_for_youtube_short") or clip.get("title") or f"Clip {idx + 1}",
+                "description": (
+                    clip.get("video_description_for_instagram")
+                    or clip.get("video_description_for_tiktok")
+                    or ""
+                ),
+                "video_description_for_instagram": clip.get("video_description_for_instagram") or "",
+                "video_description_for_tiktok": clip.get("video_description_for_tiktok") or "",
+                "why": clip.get("why") or "",
+                "predicted_score": clip.get("predicted_score"),
+                "start": start_s,
+                "end": end_s,
+                "duration": dur_s,
+                "video_url": f"/videos/{job_id}/{fname}",
+                "filename": fname,
+                "local_path": f"{OUTPUT_DIR}/{job_id}/{fname}",
+                "file_size_bytes": fsize,
+                "modified_at": int(fmtime),
+                "status": status,
+                "edited_after_upload": edited_after,
+                "youtube_upload": clip.get("youtube_upload"),
+                "caption_style": clip.get("caption_style"),
+                "recipe": clip.get("recipe"),
+                "has_blur_bars": any(
+                    (r.get("layout") or "").lower() in ("general", "wide")
+                    for r in (clip.get("layout_ranges") or [])
+                ),
+                "source_available": bool(_locate_source(job_id)),
+                "viral_hook_text": clip.get("viral_hook_text") or "",
+                "auto_hook": clip.get("auto_hook"),
+            })
+
+        if not clip_items:
+            continue
+
+        total_clips += len(clip_items)
+        uploaded_clips += proj_uploaded
+        source_path = _locate_source(job_id)
+        projects.append({
+            "job_id": job_id,
+            "title": _human_project_title(base_name, job_id),
+            "created_at": int(os.path.getctime(job_path)),
+            "updated_at": int(newest_mtime),
+            "output_format": data.get("output_format") or "vertical",
+            "source_available": bool(source_path),
+            "total_size_bytes": proj_size,
+            "clip_count": len(clip_items),
+            "uploaded_count": proj_uploaded,
+            "not_uploaded_count": len(clip_items) - proj_uploaded,
+            "clips": clip_items,
+        })
+
+    projects.sort(key=lambda p: p["updated_at"], reverse=True)
+    return {
+        "output_dir": OUTPUT_DIR,
+        "total_projects": len(projects),
+        "total_clips": total_clips,
+        "uploaded_clips": uploaded_clips,
+        "not_uploaded_clips": total_clips - uploaded_clips,
+        "projects": projects,
+    }
+
+
+@app.post("/api/library/{job_id}/open")
+async def open_local_project(job_id: str):
+    """Load a saved local project from output/<job_id> into the Clip Generator."""
+    _require_selfhost_youtube()
+    job_path = _safe_under(OUTPUT_DIR, job_id)
+    if not os.path.isdir(job_path):
+        raise HTTPException(status_code=404, detail="Saved project not found")
+    json_files = glob.glob(os.path.join(job_path, "*_metadata.json"))
+    if not json_files:
+        raise HTTPException(status_code=404, detail="Project metadata not found")
+    with open(json_files[0], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    base_name = os.path.basename(json_files[0]).replace("_metadata.json", "")
+    clips = []
+    for i, clip in enumerate(data.get("shorts") or []):
+        c = dict(clip)
+        if not c.get("deleted"):
+            raw_url = c.get("video_url") or ""
+            fname = os.path.basename(raw_url.split("?")[0].split("/")[-1]) if raw_url else ""
+            if not fname or not os.path.isfile(os.path.join(job_path, fname)):
+                fname = _canonical_clip_file(job_path, base_name, i)
+            c["video_url"] = f"/videos/{job_id}/{fname}"
+        clips.append(c)
+
+    jobs[job_id] = {
+        "status": "completed",
+        "logs": _TimedLog(["📂 Project opened from your local Saved Clips library."]),
+        "output_dir": job_path,
+        "user_id": None,
+        "result": {"clips": clips, "cost_analysis": data.get("cost_analysis")},
+    }
+    return {
+        "job_id": job_id,
+        "status": "completed",
+        "source_available": bool(_locate_source(job_id)),
+        "result": jobs[job_id]["result"],
+    }
+
+
+@app.patch("/api/library/{job_id}/{clip_index}")
+async def update_local_clip(job_id: str, clip_index: int, req: LocalClipUpdateRequest):
+    """Update a saved clip's title, description, or upload status on disk."""
+    _require_selfhost_youtube()
+    job_path = _safe_under(OUTPUT_DIR, job_id)
+    json_files = glob.glob(os.path.join(job_path, "*_metadata.json"))
+    if not json_files:
+        raise HTTPException(status_code=404, detail="Project metadata not found")
+    with open(json_files[0], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    clips = data.get("shorts") or []
+    if clip_index < 0 or clip_index >= len(clips):
+        raise HTTPException(status_code=404, detail="Clip not found")
+    clip = clips[clip_index]
+
+    if req.title is not None:
+        cleaned_title = " ".join(req.title.split()).strip()[:120]
+        if cleaned_title:
+            clip["video_title_for_youtube_short"] = cleaned_title
+    if req.description is not None:
+        clip["video_description_for_instagram"] = req.description
+        clip["video_description_for_tiktok"] = req.description
+    if req.upload_status is not None:
+        st = req.upload_status.strip().lower()
+        if st not in ("ready", "uploaded"):
+            raise HTTPException(status_code=400, detail="upload_status must be 'ready' or 'uploaded'")
+        clip["upload_status"] = st
+        if st == "ready":
+            clip.pop("youtube_upload", None)
+
+    with open(json_files[0], "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    mem_clips = (jobs.get(job_id, {}).get("result") or {}).get("clips") or []
+    if clip_index < len(mem_clips):
+        mem_clips[clip_index].update(clip)
+        if req.upload_status == "ready":
+            mem_clips[clip_index].pop("youtube_upload", None)
+
+    return {"success": True, "clip": clip}
+
+
+@app.delete("/api/library/{job_id}/{clip_index}")
+async def delete_local_clip(job_id: str, clip_index: int):
+    """Delete one saved clip's video files and mark it deleted (keeps indices stable)."""
+    _require_selfhost_youtube()
+    job_path = _safe_under(OUTPUT_DIR, job_id)
+    json_files = glob.glob(os.path.join(job_path, "*_metadata.json"))
+    if not json_files:
+        raise HTTPException(status_code=404, detail="Project metadata not found")
+    with open(json_files[0], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    clips = data.get("shorts") or []
+    if clip_index < 0 or clip_index >= len(clips):
+        raise HTTPException(status_code=404, detail="Clip not found")
+
+    base_name = os.path.basename(json_files[0]).replace("_metadata.json", "")
+    suffix = f"{base_name}_clip_{clip_index + 1}.mp4"
+    for name in os.listdir(job_path):
+        if name == suffix or name.endswith(f"_{suffix}") or name.startswith(suffix):
+            try:
+                os.remove(os.path.join(job_path, name))
+            except OSError:
+                pass
+    clips[clip_index]["deleted"] = True
+    with open(json_files[0], "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    mem_clips = (jobs.get(job_id, {}).get("result") or {}).get("clips") or []
+    if clip_index < len(mem_clips):
+        mem_clips[clip_index]["deleted"] = True
+    return {"deleted": True, "job_id": job_id, "clip_index": clip_index}
+
+
+@app.delete("/api/library/{job_id}")
+async def delete_local_project(job_id: str):
+    """Delete an entire saved project folder and its source upload from local disk."""
+    _require_selfhost_youtube()
+    if _job_is_active(job_id):
+        raise HTTPException(status_code=409, detail="Cannot delete a project while it is still processing.")
+    job_path = _safe_under(OUTPUT_DIR, job_id)
+    if not os.path.isdir(job_path):
+        raise HTTPException(status_code=404, detail="Saved project not found")
+    shutil.rmtree(job_path, ignore_errors=True)
+    jobs.pop(job_id, None)
+    # Remove any matching source upload for this job.
+    try:
+        for name in os.listdir(UPLOAD_DIR):
+            if name.startswith(f"{job_id}_"):
+                os.remove(os.path.join(UPLOAD_DIR, name))
+    except OSError:
+        pass
+    return {"deleted": True, "job_id": job_id}
+
+
 @app.post("/api/social/post")
 async def post_to_socials(req: SocialPostRequest, request: Request):
     await _ensure_job_files(req.job_id, request)
+    if req.job_id not in jobs:
+        _recover_jobs_from_disk()
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -7726,7 +8401,7 @@ async def saasshorts_actor_options(
 ):
     """Generate multiple actor image options for the user to choose from."""
     await require_managed_entitlement(request)
-    fal_key = x_fal_key
+    fal_key = x_fal_key or ("" if BILLING_ENABLED else local_secrets.get_key("fal"))
     if not fal_key:
         raise HTTPException(status_code=400, detail="Missing fal.ai API Key")
 
@@ -8157,8 +8832,8 @@ async def saasshorts_generate(
 ):
     """Generate a SaaS UGC video from a script. Returns a job_id for polling."""
     await require_managed_entitlement(request)
-    fal_key = x_fal_key
-    elevenlabs_key = x_elevenlabs_key
+    fal_key = x_fal_key or ("" if BILLING_ENABLED else local_secrets.get_key("fal"))
+    elevenlabs_key = x_elevenlabs_key or ("" if BILLING_ENABLED else local_secrets.get_key("elevenlabs"))
 
     if not fal_key:
         raise HTTPException(status_code=400, detail="Missing fal.ai API Key (X-Fal-Key header)")
@@ -8360,11 +9035,12 @@ async def saasshorts_voices(
     x_elevenlabs_key: Optional[str] = Header(None, alias="X-ElevenLabs-Key"),
 ):
     """List available ElevenLabs voices."""
-    if x_elevenlabs_key:
+    elevenlabs_key = x_elevenlabs_key or ("" if BILLING_ENABLED else local_secrets.get_key("elevenlabs"))
+    if elevenlabs_key:
         try:
             loop = asyncio.get_event_loop()
             voices = await loop.run_in_executor(
-                None, get_elevenlabs_voices, x_elevenlabs_key
+                None, get_elevenlabs_voices, elevenlabs_key
             )
             if voices:
                 return {"voices": voices, "source": "elevenlabs"}

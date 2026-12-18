@@ -49,22 +49,21 @@ const ANIMATION_OPTIONS = [
 const ANIMATION_TO_EFFECT = { pop: 'pop', 'word-highlight': 'glow', karaoke: 'highlight', none: 'none' };
 const EFFECT_TO_ANIMATION = { pop: 'pop', glow: 'word-highlight', highlight: 'karaoke', box: 'karaoke', none: 'none' };
 
-// Font size in the units /api/subtitle takes. M is what every clip ships
-// with (subtitles.AUTO_CAPTION_STYLE font_size 44), so opening the modal and
-// applying never shrinks the captions.
+// Font size in the units /api/subtitle takes. Quick presets cover subtle
+// movie/series captions down to XXS (10); the slider below covers 6–56.
 const SIZE_OPTIONS = [
-    { value: 34, label: 'S' },
-    { value: 44, label: 'M' },
-    { value: 56, label: 'L' },
-    { value: 70, label: 'XL' },
+    { value: 10, label: 'XXS' },
+    { value: 13, label: 'XS' },
+    { value: 16, label: 'S' },
+    { value: 22, label: 'M' },
+    { value: 32, label: 'L' },
 ];
 
-// Characters per line at size M, per font: Anton is condensed, Montserrat
-// wide. Bigger text gets proportionally fewer, so a line still fits the 9:16
-// frame instead of wrapping into a wall of text.
+// Characters per line at size 44, per font: Anton is condensed, Montserrat
+// wide. Bigger text gets proportionally fewer, smaller text fits more (capped at 40).
 const LINE_CHARS = { Anton: 16, 'Montserrat ExtraBold': 9, Impact: 16 };
 const lineBudget = (fontName, fontSize, oneWord) =>
-    oneWord ? 1 : Math.max(6, Math.round((LINE_CHARS[fontName] || 14) * 44 / fontSize));
+    oneWord ? 1 : Math.max(6, Math.min(40, Math.round((LINE_CHARS[fontName] || 14) * 44 / fontSize)));
 
 // libass sizes text against PlayResY 288 (subtitles.generate_ass): one unit
 // there is ~3.85 CSS px in the 1080x1920 preview, measured on burned frames.
@@ -80,13 +79,13 @@ const POSITION_OPTIONS = [
 // dimmed base text + strong active word, optional glow/pop/box effect.
 const CAPTION_PRESETS = [
     // What every clip ships with (subtitles.AUTO_CAPTION_STYLE).
-    { id: 'default', label: 'Default',  style: 'karaoke', effect: 'pop',       highlightColor: '#FFE500', baseOpacity: 1.0, uppercase: true,  fontName: 'Anton', borderWidth: 4, fontSize: 44 },
+    { id: 'default', label: 'Default',  style: 'karaoke', effect: 'pop',       highlightColor: '#FFE500', baseOpacity: 1.0, uppercase: true,  fontName: 'Anton', borderWidth: 2, fontSize: 16 },
     // Trending short-form looks (2026): word-by-word build-up, a box behind
     // the active word, one big word at a time, and the clean shadow-only look.
     { id: 'hormozi', label: 'Hormozi',  style: 'karaoke', effect: 'pop',       highlightColor: '#FFE500', baseOpacity: 1.0, uppercase: true,  fontName: 'Montserrat ExtraBold', borderWidth: 4, shadow: 2, reveal: true, fontSize: 44 },
     { id: 'pill',    label: 'Pill',     style: 'karaoke', effect: 'highlight', highlightColor: '#7C3AED', baseOpacity: 1.0, uppercase: true,  fontName: 'Montserrat ExtraBold', borderWidth: 3, fontSize: 44 },
     { id: 'oneword', label: 'One word', style: 'karaoke', effect: 'pop',       highlightColor: '#FFFFFF', baseOpacity: 1.0, uppercase: true,  fontName: 'Anton', borderWidth: 5, oneWord: true, fontSize: 70 },
-    { id: 'clean',   label: 'Clean',    style: 'karaoke', effect: 'none',      highlightColor: '#FFFFFF', baseOpacity: 0.7, uppercase: false, fontName: 'Montserrat ExtraBold', borderWidth: 0, shadow: 2, fontSize: 34 },
+    { id: 'clean',   label: 'Clean',    style: 'karaoke', effect: 'none',      highlightColor: '#FFFFFF', baseOpacity: 0.7, uppercase: false, fontName: 'Montserrat ExtraBold', borderWidth: 0, shadow: 2, fontSize: 15 },
     { id: 'lime',    label: 'Lime box', style: 'karaoke', effect: 'highlight', highlightColor: '#A3FF12', baseOpacity: 1.0, uppercase: true,  fontName: 'Montserrat ExtraBold', borderWidth: 3, fontSize: 44 },
     { id: 'tiktok',  label: 'TikTok',     style: 'karaoke', effect: 'none', highlightColor: '#FE2C55', baseOpacity: 0.75, uppercase: false, fontName: 'Verdana', borderWidth: 2 },
     { id: 'reels',   label: 'Reels',      style: 'karaoke', effect: 'none', highlightColor: '#E1306C', baseOpacity: 0.7,  uppercase: false, fontName: 'Verdana', borderWidth: 2 },
@@ -114,30 +113,54 @@ const swatchClass = (selected) =>
         ? 'ring-2 ring-[color:var(--color-accent)] ring-offset-2 ring-offset-[color:var(--color-paper-2)]'
         : 'ring-1 ring-[color:var(--color-rule-2)] hover:ring-[color:var(--color-accent)]'}`;
 
-export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll, onRemove, isProcessing, videoUrl, jobId, clipIndex, existingHook, bulkCount = 0, bulkProgress }) {
-    // Opens on the look the clip already has (the Default preset), so
-    // "apply" without touching anything changes nothing.
-    const [position, setPosition] = useState('bottom');
-    const [fontSize, setFontSize] = useState(44);
-    const [fontName, setFontName] = useState('Anton');
-    const [fontColor, setFontColor] = useState('#FFFFFF');
-    const [highlightColor, setHighlightColor] = useState('#FFE500');
-    const [borderColor, setBorderColor] = useState('#000000');
-    const [borderWidth, setBorderWidth] = useState(4);
-    const [bgColor, setBgColor] = useState('#000000');
-    const [bgOpacity, setBgOpacity] = useState(0.0);
-    const [animation, setAnimationState] = useState('pop');
+export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll, onRemove, isProcessing, videoUrl, jobId, clipIndex, existingHook, initialStyle = null, bulkCount = 0, bulkProgress }) {
+    // Opens on the look the clip already has (or the Default preset).
+    const [position, setPosition] = useState(initialStyle?.position || 'bottom');
+    const [fontSize, setFontSize] = useState(initialStyle?.font_size ?? 16);
+    const [fontName, setFontName] = useState(initialStyle?.font_name || 'Anton');
+    const [fontColor, setFontColor] = useState(initialStyle?.font_color || '#FFFFFF');
+    const [highlightColor, setHighlightColor] = useState(initialStyle?.highlight_color || '#FFE500');
+    const [borderColor, setBorderColor] = useState(initialStyle?.border_color || '#000000');
+    const [borderWidth, setBorderWidth] = useState(initialStyle?.border_width ?? 2);
+    const [bgColor, setBgColor] = useState(initialStyle?.bg_color || '#000000');
+    const [bgOpacity, setBgOpacity] = useState(initialStyle?.bg_opacity ?? 0.0);
+    const [animation, setAnimationState] = useState(EFFECT_TO_ANIMATION[initialStyle?.effect] || 'pop');
     const [showTextEditor, setShowTextEditor] = useState(false);
+    const [showPresets, setShowPresets] = useState(false);
 
     // Karaoke (server-side ASS burn) state
-    const [style, setStyle] = useState('karaoke'); // classic | karaoke
-    const [effect, setEffect] = useState('pop'); // none | glow | pop | box | highlight
-    const [baseOpacity, setBaseOpacity] = useState(1.0);
-    const [uppercase, setUppercase] = useState(true);
-    const [reveal, setReveal] = useState(false);
-    const [shadow, setShadow] = useState(0);
-    const [oneWord, setOneWord] = useState(false);
+    const [style, setStyle] = useState(initialStyle?.style || 'karaoke'); // classic | karaoke
+    const [effect, setEffect] = useState(initialStyle?.effect || 'pop'); // none | glow | pop | box | highlight
+    const [baseOpacity, setBaseOpacity] = useState(initialStyle?.base_opacity ?? 1.0);
+    const [uppercase, setUppercase] = useState(initialStyle?.uppercase ?? true);
+    const [reveal, setReveal] = useState(!!initialStyle?.reveal);
+    const [shadow, setShadow] = useState(initialStyle?.shadow ?? 0);
+    const [oneWord, setOneWord] = useState(initialStyle?.max_chars === 1);
     const [activePreset, setActivePreset] = useState('default');
+
+    // Sync controls from the clip's saved caption_style whenever the modal opens.
+    useEffect(() => {
+        if (!isOpen || !initialStyle) return;
+        setPosition(initialStyle.position || 'bottom');
+        if (initialStyle.font_size != null) setFontSize(initialStyle.font_size);
+        if (initialStyle.font_name) setFontName(initialStyle.font_name);
+        if (initialStyle.font_color) setFontColor(initialStyle.font_color);
+        if (initialStyle.highlight_color) setHighlightColor(initialStyle.highlight_color);
+        if (initialStyle.border_color) setBorderColor(initialStyle.border_color);
+        if (initialStyle.border_width != null) setBorderWidth(initialStyle.border_width);
+        if (initialStyle.bg_color) setBgColor(initialStyle.bg_color);
+        if (initialStyle.bg_opacity != null) setBgOpacity(initialStyle.bg_opacity);
+        if (initialStyle.style) setStyle(initialStyle.style);
+        if (initialStyle.effect) {
+            setEffect(initialStyle.effect);
+            setAnimationState(EFFECT_TO_ANIMATION[initialStyle.effect] || 'none');
+        }
+        if (initialStyle.base_opacity != null) setBaseOpacity(initialStyle.base_opacity);
+        if (initialStyle.uppercase != null) setUppercase(!!initialStyle.uppercase);
+        setReveal(!!initialStyle.reveal);
+        setShadow(initialStyle.shadow ?? 0);
+        setOneWord(initialStyle.max_chars === 1);
+    }, [isOpen, initialStyle]);
 
     const setAnimation = (value) => {
         setAnimationState(value);
@@ -308,58 +331,96 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                     )}
                 </div>
 
-                {/* Right: Controls */}
+                {/* Right: Controls — Font, Size, and Colors right at the top */}
                 <div className="w-full md:w-80 flex flex-col">
-                    <div className="space-y-5 flex-1 overflow-y-auto custom-scrollbar pr-1">
-                        {/* Caption presets (server-side karaoke burn) */}
+                    <div className="space-y-4 flex-1 overflow-y-auto custom-scrollbar pr-1">
+                        {/* Font Family */}
                         <div>
-                            <p className="eyebrow mb-2">Preset</p>
-                            <div className="grid grid-cols-3 gap-1.5">
-                                {CAPTION_PRESETS.map((p) => (
-                                    <button
-                                        key={p.id}
-                                        onClick={() => applyPreset(p)}
-                                        className={`px-2 py-1.5 rounded-input border text-xs transition-colors flex items-center gap-1.5 justify-center
-                                            ${activePreset === p.id
-                                                ? 'border-[color:var(--color-accent)] text-ink'
-                                                : 'border-rule2 text-muted hover:border-[color:var(--color-accent)]'}`}
-                                        title={p.label}
-                                    >
-                                        <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: p.highlightColor }} />
-                                        {p.label}
-                                    </button>
+                            <p className="eyebrow mb-1.5">Font</p>
+                            <select
+                                value={fontName}
+                                onChange={(e) => setFontName(e.target.value)}
+                                className="input-field"
+                            >
+                                {FONT_OPTIONS.map((f) => (
+                                    <option key={f.value} value={f.value} style={{ fontFamily: f.value }}>{f.label}</option>
                                 ))}
+                            </select>
+                        </div>
+
+                        {/* Size */}
+                        <div>
+                            <div className="flex items-center justify-between mb-1.5">
+                                <p className="eyebrow">Size</p>
+                                <span className="readout">{fontSize}</span>
                             </div>
-                            {style === 'karaoke' && (
-                                <div className="mt-3 space-y-3 animate-fade">
-                                    <div className="flex items-center justify-between">
-                                        <span className="readout">UPPERCASE</span>
-                                        <label className="relative inline-flex items-center cursor-pointer">
-                                            <input type="checkbox" checked={uppercase} onChange={(e) => setUppercase(e.target.checked)} className="sr-only peer" />
-                                            <div className="w-8 h-4 rounded-full bg-paper3 peer-checked:bg-brass transition-colors after:content-[''] after:absolute after:top-0 after:left-0 after:h-4 after:w-4 after:rounded-full after:bg-ink after:transition-all peer-checked:after:translate-x-full"></div>
-                                        </label>
-                                    </div>
-                                    <div>
-                                        <div className="flex justify-between mb-1">
-                                            <span className="readout">Dim inactive words</span>
-                                            <span className="readout">{Math.round(baseOpacity * 100)}%</span>
-                                        </div>
-                                        <input
-                                            type="range"
-                                            min="30"
-                                            max="100"
-                                            value={Math.round(baseOpacity * 100)}
-                                            onChange={(e) => setBaseOpacity(parseInt(e.target.value) / 100)}
-                                            className="w-full accent-[var(--color-accent)]"
-                                        />
-                                    </div>
-                                </div>
-                            )}
+                            <SegmentedControl
+                                options={SIZE_OPTIONS}
+                                value={fontSize}
+                                onChange={setFontSize}
+                                size="sm"
+                            />
+                            <div className="mt-2 flex items-center gap-2.5">
+                                <input
+                                    type="range"
+                                    min="6"
+                                    max="56"
+                                    step="1"
+                                    value={Math.min(56, Math.max(6, fontSize))}
+                                    onChange={(e) => setFontSize(parseInt(e.target.value, 10))}
+                                    aria-label="Custom font size"
+                                    className="w-full accent-[var(--color-accent)]"
+                                />
+                            </div>
+                            <div className="flex justify-between mt-0.5">
+                                <span className="readout">Micro (6)</span>
+                                <span className="readout">Large (56)</span>
+                            </div>
+                        </div>
+
+                        {/* Text Color */}
+                        <div>
+                            <p className="eyebrow mb-1.5">Text color</p>
+                            <div className="flex flex-wrap items-center gap-2">
+                                {COLOR_PRESETS.map((c) => (
+                                    <button
+                                        key={c.color}
+                                        onClick={() => setFontColor(c.color)}
+                                        className={swatchClass(fontColor === c.color)}
+                                        style={{ backgroundColor: c.color }}
+                                        title={c.label}
+                                    />
+                                ))}
+                                <label className="w-6 h-6 rounded-full border border-dashed border-rule2 cursor-pointer flex items-center justify-center hover:border-brass transition-colors overflow-hidden relative" title="Custom color">
+                                    <span className="text-xs text-muted leading-none">+</span>
+                                    <input type="color" value={fontColor} onChange={(e) => setFontColor(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
+                                </label>
+                            </div>
+                        </div>
+
+                        {/* Highlight Color */}
+                        <div>
+                            <p className="eyebrow mb-1.5">Active word highlight</p>
+                            <div className="flex flex-wrap items-center gap-2">
+                                {HIGHLIGHT_PRESETS.map((c) => (
+                                    <button
+                                        key={c.color}
+                                        onClick={() => setHighlightColor(c.color)}
+                                        className={swatchClass(highlightColor === c.color)}
+                                        style={{ backgroundColor: c.color }}
+                                        title={c.label}
+                                    />
+                                ))}
+                                <label className="w-6 h-6 rounded-full border border-dashed border-rule2 cursor-pointer flex items-center justify-center hover:border-brass transition-colors overflow-hidden relative" title="Custom highlight color">
+                                    <span className="text-xs text-muted leading-none">+</span>
+                                    <input type="color" value={highlightColor} onChange={(e) => setHighlightColor(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
+                                </label>
+                            </div>
                         </div>
 
                         {/* Position Selector */}
                         <div>
-                            <p className="eyebrow mb-2">Position</p>
+                            <p className="eyebrow mb-1.5">Position</p>
                             <SegmentedControl
                                 options={POSITION_OPTIONS}
                                 value={position}
@@ -368,19 +429,82 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                             />
                         </div>
 
-                        {/* Size */}
+                        {/* Border / Outline */}
                         <div>
-                            <p className="eyebrow mb-2">Size</p>
+                            <p className="eyebrow mb-1.5">Border</p>
+                            <div className="flex items-center gap-3">
+                                <label className="relative w-8 h-8 rounded-input border border-rule2 cursor-pointer overflow-hidden shrink-0" title="Border color">
+                                    <div className="w-full h-full" style={{ backgroundColor: borderColor }} />
+                                    <input type="color" value={borderColor} onChange={(e) => setBorderColor(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
+                                </label>
+                                <div className="flex-1">
+                                    <input
+                                        type="range"
+                                        min="0"
+                                        max="5"
+                                        value={borderWidth}
+                                        onChange={(e) => setBorderWidth(parseInt(e.target.value))}
+                                        className="w-full accent-[var(--color-accent)]"
+                                    />
+                                    <div className="flex justify-between">
+                                        <span className="readout">None</span>
+                                        <span className="readout">Thick</span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Animation Style */}
+                        <div>
+                            <p className="eyebrow mb-1.5">Animation</p>
                             <SegmentedControl
-                                options={SIZE_OPTIONS}
-                                value={fontSize}
-                                onChange={setFontSize}
+                                options={ANIMATION_OPTIONS}
+                                value={animation}
+                                onChange={setAnimation}
+                                columns={2}
                                 size="sm"
                             />
                         </div>
 
+                        {/* Quick Presets (collapsible so font/size/color stay at the top) */}
+                        <div>
+                            <button
+                                type="button"
+                                onClick={() => setShowPresets((v) => !v)}
+                                className="w-full flex items-center justify-between mb-1.5"
+                            >
+                                <span className="eyebrow">Style presets ({CAPTION_PRESETS.length})</span>
+                                <span className={`text-muted transition-transform ${showPresets ? 'rotate-180' : ''}`}>▾</span>
+                            </button>
+                            {showPresets && (
+                                <div className="grid grid-cols-3 gap-1.5 animate-fade">
+                                    {CAPTION_PRESETS.map((p) => (
+                                        <button
+                                            key={p.id}
+                                            onClick={() => applyPreset(p)}
+                                            className={`px-2 py-1.5 rounded-input border text-xs transition-colors flex items-center gap-1.5 justify-center
+                                                ${activePreset === p.id
+                                                    ? 'border-[color:var(--color-accent)] text-ink'
+                                                    : 'border-rule2 text-muted hover:border-[color:var(--color-accent)]'}`}
+                                            title={p.label}
+                                        >
+                                            <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: p.highlightColor }} />
+                                            {p.label}
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+
                         {style === 'karaoke' && (
-                            <div className="space-y-3">
+                            <div className="space-y-2.5">
+                                <div className="flex items-center justify-between">
+                                    <span className="readout">UPPERCASE</span>
+                                    <label className="relative inline-flex items-center cursor-pointer">
+                                        <input type="checkbox" checked={uppercase} onChange={(e) => setUppercase(e.target.checked)} className="sr-only peer" />
+                                        <div className="w-8 h-4 rounded-full bg-paper3 peer-checked:bg-brass transition-colors after:content-[''] after:absolute after:top-0 after:left-0 after:h-4 after:w-4 after:rounded-full after:bg-ink after:transition-all peer-checked:after:translate-x-full"></div>
+                                    </label>
+                                </div>
                                 <div className="flex items-center justify-between">
                                     <span className="readout">One word at a time</span>
                                     <label className="relative inline-flex items-center cursor-pointer">
@@ -397,20 +521,22 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                                         </label>
                                     </div>
                                 )}
+                                <div>
+                                    <div className="flex justify-between mb-1">
+                                        <span className="readout">Dim inactive words</span>
+                                        <span className="readout">{Math.round(baseOpacity * 100)}%</span>
+                                    </div>
+                                    <input
+                                        type="range"
+                                        min="30"
+                                        max="100"
+                                        value={Math.round(baseOpacity * 100)}
+                                        onChange={(e) => setBaseOpacity(parseInt(e.target.value) / 100)}
+                                        className="w-full accent-[var(--color-accent)]"
+                                    />
+                                </div>
                             </div>
                         )}
-
-                        {/* Animation Style (new) */}
-                        <div>
-                            <p className="eyebrow mb-2">Animation</p>
-                            <SegmentedControl
-                                options={ANIMATION_OPTIONS}
-                                value={animation}
-                                onChange={setAnimation}
-                                columns={2}
-                                size="sm"
-                            />
-                        </div>
 
                         {/* Editable Transcript (collapsible) */}
                         {useRemotionPreview && (
@@ -435,81 +561,6 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                                 )}
                             </div>
                         )}
-
-                        {/* Font Family */}
-                        <div>
-                            <p className="eyebrow mb-2">Font</p>
-                            <select
-                                value={fontName}
-                                onChange={(e) => setFontName(e.target.value)}
-                                className="input-field"
-                            >
-                                {FONT_OPTIONS.map((f) => (
-                                    <option key={f.value} value={f.value} style={{ fontFamily: f.value }}>{f.label}</option>
-                                ))}
-                            </select>
-                        </div>
-
-                        {/* Text Color */}
-                        <div>
-                            <p className="eyebrow mb-2">Text color</p>
-                            <div className="flex flex-wrap items-center gap-2.5">
-                                {COLOR_PRESETS.map((c) => (
-                                    <button
-                                        key={c.color}
-                                        onClick={() => setFontColor(c.color)}
-                                        className={swatchClass(fontColor === c.color)}
-                                        style={{ backgroundColor: c.color }}
-                                        title={c.label}
-                                    />
-                                ))}
-                                <label className="w-6 h-6 rounded-full border border-dashed border-rule2 cursor-pointer flex items-center justify-center hover:border-brass transition-colors overflow-hidden relative" title="Custom color">
-                                    <span className="text-xs text-muted leading-none">+</span>
-                                    <input type="color" value={fontColor} onChange={(e) => setFontColor(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
-                                </label>
-                            </div>
-                        </div>
-
-                        {/* Highlight Color (new) */}
-                        <div>
-                            <p className="eyebrow mb-2">Highlight</p>
-                            <div className="flex flex-wrap items-center gap-2.5">
-                                {HIGHLIGHT_PRESETS.map((c) => (
-                                    <button
-                                        key={c.color}
-                                        onClick={() => setHighlightColor(c.color)}
-                                        className={swatchClass(highlightColor === c.color)}
-                                        style={{ backgroundColor: c.color }}
-                                        title={c.label}
-                                    />
-                                ))}
-                            </div>
-                        </div>
-
-                        {/* Border / Outline */}
-                        <div>
-                            <p className="eyebrow mb-2">Border</p>
-                            <div className="flex items-center gap-3">
-                                <label className="relative w-8 h-8 rounded-input border border-rule2 cursor-pointer overflow-hidden shrink-0" title="Border color">
-                                    <div className="w-full h-full" style={{ backgroundColor: borderColor }} />
-                                    <input type="color" value={borderColor} onChange={(e) => setBorderColor(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
-                                </label>
-                                <div className="flex-1">
-                                    <input
-                                        type="range"
-                                        min="0"
-                                        max="5"
-                                        value={borderWidth}
-                                        onChange={(e) => setBorderWidth(parseInt(e.target.value))}
-                                        className="w-full accent-[var(--color-accent)]"
-                                    />
-                                    <div className="flex justify-between">
-                                        <span className="readout">None</span>
-                                        <span className="readout">Thick</span>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
 
                         {/* Background Box */}
                         <div>

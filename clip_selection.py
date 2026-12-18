@@ -180,9 +180,14 @@ def clip_duration_bounds():
             return default
 
     lo = _read("CLIP_MIN_SECONDS", 15.0)
+    raw_hi = os.environ.get("CLIP_MAX_SECONDS", "").strip()
     hi = _read("CLIP_MAX_SECONDS", 60.0)
     lo = min(max(lo, 5.0), 175.0)
     hi = min(max(hi, 10.0), 180.0)
+    # If only CLIP_MIN_SECONDS was raised (e.g. 60s) and CLIP_MAX_SECONDS was
+    # left unset, widen the ceiling instead of squeezing into a 5-second band.
+    if not raw_hi and hi < lo + 30.0:
+        hi = min(180.0, max(hi, lo + 60.0))
     if hi < lo + 5.0:  # keep a real band: degenerate ranges starve the model
         hi = min(180.0, lo + 5.0)
     return round(lo, 3), round(hi, 3)
@@ -300,6 +305,76 @@ def dedupe_overlapping(shorts, ratio=0.25):
     return [c for _, c in sorted(kept, key=lambda p: p[0])]
 
 
+def enforce_duration_bounds(start, end, video_duration,
+                            min_duration=15.0, max_duration=60.0,
+                            words=None):
+    """Guarantee a clip's [start, end] stays within [0, video_duration] and
+    satisfies [min_duration, max_duration] (or spans the full video when the
+    source itself is shorter than min_duration).
+
+    Extends onto word boundaries when ``words`` are supplied; falls back to
+    exact timestamp expansion (forward first, then shifting start backward near
+    the end of the source) so no clip slips through shorter than min_duration.
+    """
+    vd = max(0.0, float(video_duration or 0.0))
+    lo = max(0.0, float(min_duration or 0.0))
+    hi = max(lo, float(max_duration or lo))
+
+    s = max(0.0, min(vd, float(start)))
+    e = max(s, min(vd, float(end)))
+
+    if vd <= 0.0:
+        return (round(s, 3), round(e, 3))
+    if vd <= lo:
+        return (0.0, round(vd, 3))
+
+    starts = [float(w.get("s", 0)) for w in words] if words else []
+    ends = [float(w.get("e", 0)) for w in words] if words else []
+
+    if e - s < lo:
+        # 1. Prefer extending the ending forward (on a word boundary if available).
+        target_end = s + lo
+        if target_end <= vd:
+            later = [we for we in ends if target_end <= we <= min(vd, s + hi)]
+            if later:
+                e = min(vd, s + hi, min(later) + 0.2)
+            else:
+                e = min(vd, target_end)
+        else:
+            e = vd
+
+        # 2. If we hit the end of the video and are still short, pull start earlier.
+        if e - s < lo:
+            target_start = max(0.0, e - lo)
+            earlier = [ws for ws in starts if max(0.0, e - hi) <= ws <= target_start]
+            if earlier:
+                s = max(0.0, e - hi, max(earlier) - 0.2)
+            else:
+                s = target_start
+
+        # 3. Absolute safety clamp so gaps/rounding never leave e - s < lo.
+        if e - s < lo:
+            e = min(vd, s + lo)
+            if e - s < lo:
+                s = max(0.0, e - lo)
+
+    if e - s > hi:
+        target_end = s + hi
+        earlier_ends = [we for we in ends if s + lo <= we <= target_end]
+        if earlier_ends:
+            e = min(vd, target_end, max(earlier_ends) + 0.2)
+        else:
+            e = min(vd, target_end)
+
+    s = round(s, 3)
+    e = round(e, 3)
+    if round(e - s, 3) < lo:
+        e = round(min(vd, s + lo), 3)
+        if round(e - s, 3) < lo:
+            s = round(max(0.0, e - lo), 3)
+    return (s, e)
+
+
 def snap_clip_to_words(start, end, words, video_duration,
                        min_duration=15.0, max_duration=60.0,
                        search_window=1.5, max_lead=0.35, max_tail=0.45):
@@ -310,11 +385,15 @@ def snap_clip_to_words(start, end, words, video_duration,
     mid-word.
 
     words: [{'w','s','e'}, ...] for the whole video, sorted by start.
-    Returns (start, end); falls back to the input if no words are nearby or
-    snapping cannot satisfy the duration bounds.
+    Returns (start, end), always enforcing [min_duration, max_duration]
+    (clamped to video_duration when the source itself is shorter).
     """
     original = (round(float(start), 3), round(float(end), 3))
     if not words:
+        if (original[1] - original[0] < min_duration
+                or original[1] - original[0] > max_duration):
+            return enforce_duration_bounds(
+                start, end, video_duration, min_duration, max_duration)
         return original
 
     starts = [float(w.get("s", 0)) for w in words]
@@ -346,20 +425,9 @@ def snap_clip_to_words(start, end, words, video_duration,
             tail = max_tail
         new_end = min(float(video_duration), word_end + tail)
 
-    # Repair duration bounds while staying on word boundaries.
-    if new_end - new_start < min_duration:
-        target = new_start + min_duration
-        later = sorted(e for e in ends if e >= target)
-        if later and later[0] - new_start <= max_duration:
-            new_end = min(float(video_duration), later[0] + 0.2)
-        else:
-            return original
-    if new_end - new_start > max_duration:
-        target = new_start + max_duration
-        earlier = [e for e in ends if new_start < e <= target]
-        new_end = (max(earlier) + 0.2) if earlier else target
-        new_end = min(new_end, new_start + max_duration, float(video_duration))
-
-    if new_end <= new_start or new_end - new_start < min_duration:
-        return original
+    # Repair duration bounds while staying on word boundaries when possible.
+    if new_end - new_start < min_duration or new_end - new_start > max_duration:
+        return enforce_duration_bounds(
+            new_start, new_end, video_duration,
+            min_duration=min_duration, max_duration=max_duration, words=words)
     return (round(new_start, 3), round(new_end, 3))

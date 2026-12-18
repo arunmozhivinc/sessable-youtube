@@ -2,11 +2,13 @@ import React, { useState, useEffect, useReducer, useRef, useCallback, useMemo, u
 import {
     X, Loader2, Plus, Trash2, ChevronUp, ChevronDown, Scissors,
     AlertCircle, Undo2, Redo2, ChevronsRight, ChevronsLeft,
-    PanelLeft, PanelLeftClose, Film,
+    PanelLeft, PanelLeftClose, Film, Type,
 } from 'lucide-react';
 import { getApiUrl, withParam } from '../config';
 import { apiFetch, apiJson, QuotaError, openQuotaWall } from '../lib/api';
+import { TRANSITION_OPTIONS, FADE_OPTIONS, effectiveTotalDuration } from '../lib/transitions';
 import { useAuth } from '../contexts/AuthContext';
+import SubtitleModal from './SubtitleModal';
 
 // Full-screen clip editor: shows WHICH source segments a clip was cut from,
 // lets the user trim/extend/split/reorder them (word-snapped), and re-renders
@@ -16,7 +18,7 @@ const MIN_SEGMENT_SECONDS = 0.5;
 const SNAP_WINDOW_SECONDS = 0.35;
 
 // Hiding the source is a working preference, not a per-clip one, so it sticks.
-const HIDE_SOURCE_KEY = 'openshorts_editor_hide_source';
+const HIDE_SOURCE_KEY = 'sessable_editor_hide_source';
 
 // Words per memoised transcript slice. See TranscriptChunk for why this exists.
 const CHUNK_WORDS = 50;
@@ -107,12 +109,25 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     // Framing override: 'auto' (classifier) | 'full' (whole frame) | 'track'.
     const [framing, setFraming] = useState('auto');
     const [renderedFraming, setRenderedFraming] = useState('auto');
+    // Optional between-segment xfade transition + intro/outro fade-from/to-black.
+    const [transition, setTransition] = useState('none');
+    const [renderedTransition, setRenderedTransition] = useState('none');
+    const [transitionDuration, setTransitionDuration] = useState(0.4);
+    const [renderedTransitionDuration, setRenderedTransitionDuration] = useState(0.4);
+    const [fadeIn, setFadeIn] = useState(0);
+    const [renderedFadeIn, setRenderedFadeIn] = useState(0);
+    const [fadeOut, setFadeOut] = useState(0);
+    const [renderedFadeOut, setRenderedFadeOut] = useState(0);
     // The recipe of the currently RENDERED preview (playhead maps onto it).
     const [renderedSegments, setRenderedSegments] = useState(null);
     const [previewUrl, setPreviewUrl] = useState(null);
     const [rendering, setRendering] = useState(false);
     const [renderSeconds, setRenderSeconds] = useState(0);
     const [renderError, setRenderError] = useState(null);
+    const [showSubtitleModal, setShowSubtitleModal] = useState(false);
+    const [subtitling, setSubtitling] = useState(false);
+    const [currentFile, setCurrentFile] = useState('');
+    const [captionStyle, setCaptionStyle] = useState(null);
     const [confirmClose, setConfirmClose] = useState(false);
     const [selectedWord, setSelectedWord] = useState(null);
     const [playhead, setPlayhead] = useState(0);
@@ -190,8 +205,18 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 setRenderedSegments(data.segments.map((s) => ({ ...s })));
                 setFraming(data.framing || 'auto');
                 setRenderedFraming(data.framing || 'auto');
+                setTransition(data.transition || 'none');
+                setRenderedTransition(data.transition || 'none');
+                setTransitionDuration(data.transition_duration ?? 0.4);
+                setRenderedTransitionDuration(data.transition_duration ?? 0.4);
+                setFadeIn(data.fade_in ?? 0);
+                setRenderedFadeIn(data.fade_in ?? 0);
+                setFadeOut(data.fade_out ?? 0);
+                setRenderedFadeOut(data.fade_out ?? 0);
                 setReapplyCaptions(true);
-                setPreviewUrl(getApiUrl(`/videos/${jobId}/${data.current_file}`));
+                setCurrentFile(data.current_file || '');
+                setCaptionStyle(data.caption_style || null);
+                setPreviewUrl(getApiUrl(`/videos/${jobId}/${encodeURIComponent(data.current_file)}`));
             } catch (e) {
                 if (!cancelled) setLoadError(e.detail || e.message || 'could not load the clip recipe');
             }
@@ -211,12 +236,17 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     // the hide button asks for, so both cases share one code path.
     const sourceOpen = sourceAvailable && showSource;
 
-    const total = totalOf(segments);
+    const total = effectiveTotalDuration(segments, transition, transitionDuration);
+    const transitionsDirty = transition !== renderedTransition
+        || transitionDuration !== renderedTransitionDuration
+        || fadeIn !== renderedFadeIn
+        || fadeOut !== renderedFadeOut;
     const dirty = useMemo(() => {
         if (!renderedSegments) return false;
         return JSON.stringify(segments) !== JSON.stringify(renderedSegments)
-            || framing !== renderedFraming;
-    }, [segments, renderedSegments, framing, renderedFraming]);
+            || framing !== renderedFraming
+            || transitionsDirty;
+    }, [segments, renderedSegments, framing, renderedFraming, transitionsDirty]);
 
     // Trim bounds: with the source gone, cuts must stay inside the range the
     // canonical file was rendered from.
@@ -458,7 +488,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
         // A framing change invalidates the whole file even where the ranges
         // still line up: the crop baked into those frames is not what will
         // come out.
-        if (!renderedSegments || framing !== renderedFraming) {
+        if (!renderedSegments || framing !== renderedFraming || transitionsDirty) {
             return [{ start: 0, end: totalOf(segments), rendered: null }];
         }
         const spans = [];
@@ -509,7 +539,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             clipAcc += segLen;
         }
         return spans;
-    }, [segments, renderedSegments, framing, renderedFraming]);
+    }, [segments, renderedSegments, framing, renderedFraming, transitionsDirty]);
 
     const missingSeconds = useMemo(() => coverage.reduce(
         (acc, sp) => (sp.rendered === null ? acc + (sp.end - sp.start) : acc), 0), [coverage]);
@@ -854,6 +884,10 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                     snap_to_words: false, // boundaries are already word-snapped client-side
                     reapply_captions: reapplyCaptions,
                     framing,
+                    transition,
+                    transition_duration: transitionDuration,
+                    fade_in: fadeIn,
+                    fade_out: fadeOut,
                 }),
             });
             if (!res.ok) {
@@ -865,8 +899,19 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             setRenderedSegments(data.recipe.segments.map((s) => ({ ...s })));
             setRenderedFraming(data.framing || 'auto');
             setFraming(data.framing || 'auto');
+            setRenderedTransition(data.transition || 'none');
+            setTransition(data.transition || 'none');
+            setRenderedTransitionDuration(data.transition_duration ?? 0.4);
+            setTransitionDuration(data.transition_duration ?? 0.4);
+            setRenderedFadeIn(data.fade_in ?? 0);
+            setFadeIn(data.fade_in ?? 0);
+            setRenderedFadeOut(data.fade_out ?? 0);
+            setFadeOut(data.fade_out ?? 0);
             dispatch({ type: 'init', segments: data.recipe.segments.map((s) => ({ ...s })) });
             setPreviewUrl(withParam(getApiUrl(data.new_video_url), 't', Date.now()));
+            if (data.new_video_url) {
+                setCurrentFile(data.new_video_url.split('/').pop() || '');
+            }
             onRerendered?.(clipIndex, data);
             refreshMe();
         } catch (e) {
@@ -879,6 +924,106 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             }
         } finally {
             setRendering(false);
+        }
+    };
+
+    const stripBurns = (filename) => {
+        let f = filename || '';
+        let prev;
+        do {
+            prev = f;
+            f = f.replace(/^subtitled_\d+_/, '').replace(/^hooked_\d+_/, '').replace(/^hook_/, '');
+        } while (f !== prev);
+        return f;
+    };
+
+    const handleApplySubtitles = async (options) => {
+        setSubtitling(true);
+        setRenderError(null);
+        try {
+            const res = await apiFetch('/api/subtitle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    job_id: jobId,
+                    clip_index: clipIndex,
+                    position: options.position,
+                    font_size: options.fontSize,
+                    font_name: options.fontName,
+                    font_color: options.fontColor,
+                    border_color: options.borderColor,
+                    border_width: options.borderWidth,
+                    bg_color: options.bgColor,
+                    bg_opacity: options.bgOpacity,
+                    style: options.style || 'karaoke',
+                    highlight_color: options.highlightColor || '#FFE500',
+                    effect: options.effect || 'none',
+                    base_opacity: options.baseOpacity ?? 1.0,
+                    uppercase: !!options.uppercase,
+                    reveal: !!options.reveal,
+                    shadow: options.shadow ?? 0,
+                    max_chars: options.maxChars ?? null,
+                    max_duration: options.maxDuration ?? null,
+                    input_filename: currentFile || undefined,
+                    words: options.captions
+                        ? options.captions.map((c) => ({ text: c.text, startMs: c.startMs, endMs: c.endMs }))
+                        : null,
+                }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.detail || `Subtitle render failed (HTTP ${res.status})`);
+            if (data.new_video_url) {
+                setPreviewUrl(withParam(getApiUrl(data.new_video_url), 't', Date.now()));
+                setCurrentFile(data.new_video_url.split('/').pop() || '');
+            }
+            setCaptionStyle({
+                position: options.position, font_size: options.fontSize, font_name: options.fontName,
+                font_color: options.fontColor, border_color: options.borderColor, border_width: options.borderWidth,
+                bg_color: options.bgColor, bg_opacity: options.bgOpacity, style: options.style || 'karaoke',
+                highlight_color: options.highlightColor || '#FFE500', effect: options.effect || 'none',
+                base_opacity: options.baseOpacity ?? 1.0, uppercase: !!options.uppercase,
+                reveal: !!options.reveal, shadow: options.shadow ?? 0,
+            });
+            setShowSubtitleModal(false);
+            onRerendered?.(clipIndex, {
+                new_video_url: data.new_video_url,
+                recipe: { v: 1, segments: renderedSegments || segments, framing, transition, transition_duration: transitionDuration, fade_in: fadeIn, fade_out: fadeOut },
+                start: Math.min(...segments.map((s) => s.start)),
+                end: Math.max(...segments.map((s) => s.end)),
+            });
+        } catch (e) {
+            setRenderError(e.message || 'Subtitle render failed');
+        } finally {
+            setSubtitling(false);
+        }
+    };
+
+    const handleRemoveSubtitles = async () => {
+        setSubtitling(true);
+        setRenderError(null);
+        try {
+            const res = await apiFetch('/api/subtitle/remove', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ job_id: jobId, clip_index: clipIndex }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.detail || 'Could not remove captions');
+            if (data.new_video_url) {
+                setPreviewUrl(withParam(getApiUrl(data.new_video_url), 't', Date.now()));
+                setCurrentFile(data.new_video_url.split('/').pop() || '');
+            }
+            setShowSubtitleModal(false);
+            onRerendered?.(clipIndex, {
+                new_video_url: data.new_video_url,
+                recipe: { v: 1, segments: renderedSegments || segments, framing, transition, transition_duration: transitionDuration, fade_in: fadeIn, fade_out: fadeOut },
+                start: Math.min(...segments.map((s) => s.start)),
+                end: Math.max(...segments.map((s) => s.end)),
+            });
+        } catch (e) {
+            setRenderError(e.message || 'Could not remove captions');
+        } finally {
+            setSubtitling(false);
         }
     };
 
@@ -1476,8 +1621,8 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                             <div className="grid grid-cols-3 gap-1.5">
                                 {[
                                     { value: 'auto', label: 'auto', hint: 'AI decides per scene' },
-                                    { value: 'full', label: 'full frame', hint: 'whole shot, no side-crop' },
-                                    { value: 'track', label: 'track subject', hint: 'crop follows the person' },
+                                    { value: 'track', label: 'fill (no blur)', hint: 'Full 9:16 crop following subject — no blurred top/bottom bars' },
+                                    { value: 'full', label: 'blurred bars', hint: 'Whole wide frame with blurred filler top & bottom' },
                                 ].map((f) => (
                                     <button
                                         key={f.value}
@@ -1507,6 +1652,79 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                             )}
                         </div>
 
+                        {/* transitions & fades */}
+                        <div className="space-y-2.5">
+                            <p className="eyebrow">Transitions</p>
+                            <div>
+                                <div className="flex items-center justify-between mb-1">
+                                    <span className="text-[11px] lowercase text-muted">
+                                        between segments ({Math.max(0, segments.length - 1)})
+                                    </span>
+                                </div>
+                                <select
+                                    value={transition}
+                                    onChange={(e) => setTransition(e.target.value)}
+                                    disabled={segments.length < 2}
+                                    aria-label="Cut transition"
+                                    className="input-field text-xs py-1.5 disabled:opacity-45"
+                                >
+                                    {TRANSITION_OPTIONS.map((t) => (
+                                        <option key={t.value} value={t.value}>{t.label}</option>
+                                    ))}
+                                </select>
+                                {segments.length < 2 && (
+                                    <p className="text-[11px] text-muted mt-1 leading-relaxed">
+                                        split or add a second segment to place cut transitions between clips
+                                    </p>
+                                )}
+                                {segments.length >= 2 && transition !== 'none' && (
+                                    <div className="mt-2">
+                                        <div className="flex justify-between mb-0.5">
+                                            <span className="readout">duration</span>
+                                            <span className="readout">{transitionDuration.toFixed(1)}s</span>
+                                        </div>
+                                        <input
+                                            type="range"
+                                            min="0.2"
+                                            max="1.2"
+                                            step="0.1"
+                                            value={transitionDuration}
+                                            onChange={(e) => setTransitionDuration(parseFloat(e.target.value))}
+                                            className="w-full accent-[var(--color-accent)]"
+                                        />
+                                    </div>
+                                )}
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                                <div>
+                                    <span className="text-[11px] lowercase text-muted block mb-1">fade in</span>
+                                    <select
+                                        value={fadeIn}
+                                        onChange={(e) => setFadeIn(parseFloat(e.target.value))}
+                                        aria-label="Fade in duration"
+                                        className="input-field text-xs py-1.5"
+                                    >
+                                        {FADE_OPTIONS.map((o) => (
+                                            <option key={o.value} value={o.value}>{o.label}</option>
+                                        ))}
+                                    </select>
+                                </div>
+                                <div>
+                                    <span className="text-[11px] lowercase text-muted block mb-1">fade out</span>
+                                    <select
+                                        value={fadeOut}
+                                        onChange={(e) => setFadeOut(parseFloat(e.target.value))}
+                                        aria-label="Fade out duration"
+                                        className="input-field text-xs py-1.5"
+                                    >
+                                        {FADE_OPTIONS.map((o) => (
+                                            <option key={o.value} value={o.value}>{o.label}</option>
+                                        ))}
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+
                         {/* toggles */}
                         <div className="space-y-2.5">
                             <label className="flex items-center justify-between cursor-pointer">
@@ -1523,6 +1741,15 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                                     <span className="w-8 h-4 rounded-full bg-paper3 peer-checked:bg-brass transition-colors after:content-[''] after:absolute after:left-0.5 after:top-0.5 after:w-3 after:h-3 after:rounded-full after:bg-ink after:transition-transform peer-checked:after:translate-x-4" />
                                 </span>
                             </label>
+                            <button
+                                type="button"
+                                onClick={() => setShowSubtitleModal(true)}
+                                disabled={rendering || subtitling}
+                                className="w-full py-2 px-3 rounded-input border border-rule2 hover:border-[color:var(--color-accent)] hover:bg-paper3 text-xs lowercase text-ink flex items-center justify-center gap-2 transition-colors disabled:opacity-45"
+                            >
+                                <Type size={14} className="text-brass" />
+                                edit captions, font &amp; colors
+                            </button>
                         </div>
 
                         {/* keyboard legend — moved off the clip track, which no longer
@@ -1569,6 +1796,17 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                     </div>
                 </div>
             </div>
+            <SubtitleModal
+                isOpen={showSubtitleModal}
+                onClose={() => setShowSubtitleModal(false)}
+                onGenerate={handleApplySubtitles}
+                onRemove={handleRemoveSubtitles}
+                isProcessing={subtitling}
+                videoUrl={currentFile ? getApiUrl(`/videos/${jobId}/${encodeURIComponent(stripBurns(currentFile))}`) : previewUrl}
+                jobId={jobId}
+                clipIndex={clipIndex}
+                initialStyle={captionStyle}
+            />
         </div>
     );
 }

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Link2, Upload, FileVideo, X, Info, Loader2, ChevronDown } from 'lucide-react';
 import { track } from '../lib/analytics';
 import { getApiUrl } from '../config';
+import { useAuth } from '../contexts/AuthContext';
 import SourceCost from './SourceCost';
 
 const SUPPORTED_PLATFORMS = [
@@ -30,8 +31,47 @@ const readVideoDuration = (file) => new Promise((resolve) => {
     } catch { resolve(null); }
 });
 
+const LANGUAGE_OPTIONS = [
+    { value: 'en', label: 'English (recommended for EN)' },
+    { value: 'auto', label: 'Auto-detect' },
+    { value: 'es', label: 'Spanish' },
+    { value: 'hi', label: 'Hindi' },
+    { value: 'ta', label: 'Tamil' },
+    { value: 'fr', label: 'French' },
+    { value: 'de', label: 'German' },
+    { value: 'pt', label: 'Portuguese' },
+    { value: 'ja', label: 'Japanese' },
+    { value: 'ko', label: 'Korean' },
+];
+
+const CAPTION_SIZE_OPTIONS = [
+    { value: '0', label: 'Off (no auto-captions)' },
+    { value: '8', label: 'Micro (8)' },
+    { value: '10', label: 'XXS (10)' },
+    { value: '13', label: 'XS (13)' },
+    { value: '16', label: 'Small (16 · default)' },
+    { value: '22', label: 'Medium (22)' },
+    { value: '30', label: 'Large (30)' },
+];
+
+// Parse "90", "1:30", or "01:02:30" into seconds (or null if blank/invalid).
+const parseClock = (raw) => {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    if (/^\d+(\.\d+)?$/.test(s)) return parseFloat(s);
+    const parts = s.split(':').map((p) => p.trim());
+    if (parts.length < 2 || parts.length > 3 || parts.some((p) => !/^\d+(\.\d+)?$/.test(p))) return NaN;
+    return parts.reduce((acc, p) => acc * 60 + parseFloat(p), 0);
+};
+
+const formatLimit = (mb) => (mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GB` : `${mb} MB`);
+
 export default function MediaInput({ onProcess, isProcessing }) {
+    const { isManaged } = useAuth();
     const [youtubeUrlEnabled, setYoutubeUrlEnabled] = useState(true);
+    const [maxUploadMb, setMaxUploadMb] = useState(10240);
+    const [defaultClipMin, setDefaultClipMin] = useState(60);
+    const [defaultClipMax, setDefaultClipMax] = useState(120);
     // File upload is the primary path; the link is secondary.
     const [mode, setMode] = useState('file'); // 'file' | 'url'
     const [url, setUrl] = useState('');
@@ -64,6 +104,21 @@ export default function MediaInput({ onProcess, isProcessing }) {
     const [layout, setLayout] = useState(() => {
         try { return localStorage.getItem('os_layout') || 'auto'; } catch { return 'auto'; }
     });
+    const [language, setLanguage] = useState(() => {
+        try { return localStorage.getItem('os_language') || 'en'; } catch { return 'en'; }
+    });
+    const [captionSize, setCaptionSize] = useState(() => {
+        // v2 key: default dropped from 26 to 16 so an older saved '26' doesn't stick.
+        try { return localStorage.getItem('os_caption_size_v2') || '16'; } catch { return '16'; }
+    });
+    // Fill vertical/square frame by promoting blurred-letterbox GENERAL shots
+    // to full-bleed subject tracking (TRACK). On by default.
+    const [noBlurBars, setNoBlurBars] = useState(() => {
+        try { return localStorage.getItem('os_no_blur_bars') !== '0'; } catch { return true; }
+    });
+    // Optional MM:SS / HH:MM:SS slice for self-hosted users on huge movies/episodes.
+    const [rangeFrom, setRangeFrom] = useState('');
+    const [rangeTo, setRangeTo] = useState('');
     const infoRef = useRef(null);
 
     // Close the compatibility popover on any outside click.
@@ -98,6 +153,15 @@ export default function MediaInput({ onProcess, isProcessing }) {
                     setYoutubeUrlEnabled(false);
                     setMode('file');
                 }
+                if (cfg && Number.isFinite(cfg.maxUploadMb) && cfg.maxUploadMb > 0) {
+                    setMaxUploadMb(cfg.maxUploadMb);
+                }
+                if (cfg && Number.isFinite(cfg.defaultClipMinSeconds) && cfg.defaultClipMinSeconds > 0) {
+                    setDefaultClipMin(Math.round(cfg.defaultClipMinSeconds));
+                }
+                if (cfg && Number.isFinite(cfg.defaultClipMaxSeconds) && cfg.defaultClipMaxSeconds > 0) {
+                    setDefaultClipMax(Math.round(cfg.defaultClipMaxSeconds));
+                }
             })
             .catch(() => {});
     }, []);
@@ -120,6 +184,12 @@ export default function MediaInput({ onProcess, isProcessing }) {
     const handleSubmit = (e) => {
         e.preventDefault();
         if (!acknowledged) return;
+        const parsedFrom = !isManaged ? parseClock(rangeFrom) : null;
+        const parsedTo = !isManaged ? parseClock(rangeTo) : null;
+        if (Number.isNaN(parsedFrom) || Number.isNaN(parsedTo)) return;
+        const srcStart = range ? Math.round(range.start) : (parsedFrom != null ? Math.round(parsedFrom) : null);
+        const srcEnd = range ? Math.round(range.end) : (parsedTo != null ? Math.round(parsedTo) : null);
+        const capNum = parseInt(captionSize, 10);
         const advanced = {
             targetClips: targetClips || null,
             clipMinSeconds: clipMinSeconds || null,
@@ -127,13 +197,20 @@ export default function MediaInput({ onProcess, isProcessing }) {
             autoHook,
             autoHookStyle,
             layout,
-            sourceStart: range ? Math.round(range.start) : null,
-            sourceEnd: range ? Math.round(range.end) : null,
+            language: language || 'auto',
+            captions: capNum === 0 ? false : true,
+            captionFontSize: capNum > 0 ? capNum : null,
+            noBlurBars: outputFormat !== 'horizontal' ? noBlurBars : false,
+            sourceStart: srcStart,
+            sourceEnd: srcEnd,
         };
         try {
             localStorage.setItem('os_auto_hook', autoHook ? '1' : '0');
             localStorage.setItem('os_auto_hook_style_v2', autoHookStyle);
             localStorage.setItem('os_layout', layout);
+            localStorage.setItem('os_language', language);
+            localStorage.setItem('os_caption_size_v2', captionSize);
+            localStorage.setItem('os_no_blur_bars', noBlurBars ? '1' : '0');
         } catch { /* ignore */ }
         if (mode === 'url' && url) {
             onProcess({ type: 'url', payload: url, acknowledged: true, outputFormat, ...advanced });
@@ -247,13 +324,13 @@ export default function MediaInput({ onProcess, isProcessing }) {
                             <label className="cursor-pointer block">
                                 <input
                                     type="file"
-                                    accept="video/*"
+                                    accept="video/*,.mkv,.webm,.mov,.mp4"
                                     onChange={(e) => setFile(e.target.files?.[0] || null)}
                                     className="hidden"
                                 />
                                 <Upload className="mx-auto mb-3 text-muted" size={18} />
                                 <p className="text-ink2 lowercase">Click to upload or drag and drop</p>
-                                <p className="readout mt-2">MP4, MOV up to 500MB · at least {MIN_SOURCE_SECONDS}s long</p>
+                                <p className="readout mt-2">MP4, MOV, MKV up to {formatLimit(maxUploadMb)} · at least {MIN_SOURCE_SECONDS}s long</p>
                             </label>
                         )}
                     </div>
@@ -301,6 +378,22 @@ export default function MediaInput({ onProcess, isProcessing }) {
                             );
                         })}
                     </div>
+                    {outputFormat !== 'horizontal' && (
+                        <label className="mt-3 flex items-start gap-2.5 p-2.5 rounded-input border border-rule bg-paper2/60 cursor-pointer select-none hover:border-rule2 transition-colors">
+                            <input
+                                type="checkbox"
+                                checked={noBlurBars}
+                                onChange={(e) => setNoBlurBars(e.target.checked)}
+                                className="mt-0.5 w-4 h-4 shrink-0 accent-[var(--color-accent)] cursor-pointer"
+                            />
+                            <span className="min-w-0">
+                                <span className="block text-xs text-ink lowercase">fill frame (no blurred top/bottom bars)</span>
+                                <span className="block text-[11px] leading-snug text-muted mt-0.5">
+                                    Crops and tracks subjects to fill the full frame instead of padding wide shots with blurred bars.
+                                </span>
+                            </span>
+                        </label>
+                    )}
                 </div>
 
                 {/* Advanced generation controls — collapsed by default; blank = AI decides */}
@@ -312,7 +405,10 @@ export default function MediaInput({ onProcess, isProcessing }) {
                     >
                         <ChevronDown size={14} className={`transition-transform ${showAdvanced ? 'rotate-180' : ''}`} />
                         advanced options
-                        {(targetClips || clipMinSeconds || clipMaxSeconds || !autoHook) && (
+                        <span className="readout ml-1">
+                            ({clipMinSeconds || defaultClipMin}–{clipMaxSeconds || defaultClipMax}s clips)
+                        </span>
+                        {(targetClips || clipMinSeconds || clipMaxSeconds || !autoHook || language !== 'auto' || captionSize !== '16' || rangeFrom || rangeTo) && (
                             <span className="text-brass">·</span>
                         )}
                     </button>
@@ -336,7 +432,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
                                     type="number" min="5" max="175" step="1"
                                     value={clipMinSeconds}
                                     onChange={(e) => setClipMinSeconds(e.target.value)}
-                                    placeholder="15"
+                                    placeholder={String(defaultClipMin)}
                                     className="input-field"
                                 />
                             </div>
@@ -346,14 +442,66 @@ export default function MediaInput({ onProcess, isProcessing }) {
                                     type="number" min="10" max="180" step="1"
                                     value={clipMaxSeconds}
                                     onChange={(e) => setClipMaxSeconds(e.target.value)}
-                                    placeholder="60"
+                                    placeholder={String(defaultClipMax)}
                                     className="input-field"
                                 />
                             </div>
                             <p className="col-span-1 sm:col-span-3 text-[11px] leading-relaxed text-muted">
-                                Targets, not guarantees: the AI returns fewer clips when the
-                                material doesn't hold them. Leave blank to let it decide.
+                                Defaults to {defaultClipMin}–{defaultClipMax}s per clip (every generated clip is enforced to at least {clipMinSeconds || defaultClipMin}s unless the source video is shorter).
                             </p>
+                            <div className="col-span-1 sm:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-3 sm:pt-1 border-t border-rule">
+                                <span className="text-xs text-ink2">spoken language</span>
+                                <select
+                                    value={language}
+                                    onChange={(e) => setLanguage(e.target.value)}
+                                    className="input-field !w-auto text-xs py-1.5"
+                                    aria-label="spoken language"
+                                >
+                                    {LANGUAGE_OPTIONS.map((l) => (
+                                        <option key={l.value} value={l.value}>{l.label}</option>
+                                    ))}
+                                </select>
+                            </div>
+                            <div className="col-span-1 sm:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-3 sm:pt-1 border-t border-rule">
+                                <span className="text-xs text-ink2">auto-caption size</span>
+                                <select
+                                    value={captionSize}
+                                    onChange={(e) => setCaptionSize(e.target.value)}
+                                    className="input-field !w-auto text-xs py-1.5"
+                                    aria-label="auto-caption size"
+                                >
+                                    {CAPTION_SIZE_OPTIONS.map((c) => (
+                                        <option key={c.value} value={c.value}>{c.label}</option>
+                                    ))}
+                                </select>
+                            </div>
+                            {!isManaged && (
+                                <div className="col-span-1 sm:col-span-3 pt-3 sm:pt-1 border-t border-rule">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                                        <span className="text-xs text-ink2">only process range (optional)</span>
+                                        <span className="readout">MM:SS or HH:MM:SS</span>
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-2">
+                                        <input
+                                            type="text"
+                                            value={rangeFrom}
+                                            onChange={(e) => setRangeFrom(e.target.value)}
+                                            placeholder="from (e.g. 10:00)"
+                                            className={`input-field text-xs py-1.5 ${Number.isNaN(parseClock(rangeFrom)) ? '!border-danger' : ''}`}
+                                        />
+                                        <input
+                                            type="text"
+                                            value={rangeTo}
+                                            onChange={(e) => setRangeTo(e.target.value)}
+                                            placeholder="to (e.g. 25:00)"
+                                            className={`input-field text-xs py-1.5 ${Number.isNaN(parseClock(rangeTo)) ? '!border-danger' : ''}`}
+                                        />
+                                    </div>
+                                    <p className="text-[11px] leading-relaxed text-muted mt-1">
+                                        For long movies or episodes on CPU, slice just the scene you want before clipping.
+                                    </p>
+                                </div>
+                            )}
                             <div className="col-span-1 sm:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-3 sm:pt-1 border-t border-rule">
                                 <span className="text-xs text-ink2">vertical layout</span>
                                 <select
